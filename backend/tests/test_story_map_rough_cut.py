@@ -1,0 +1,426 @@
+"""Story map quote grounding, rough-cut planning, draft conversion, and NLE compatibility."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from backend.pipeline.clip_finder import WindowSize
+from backend.services.studio.models import Draft, Scene
+from backend.services.studio.rough_cut import RoughCutRequest, draft_from_plan, plan_rough_cut
+from backend.services.studio.story_map import StoryBeat, StoryMap, build_story_map
+
+
+def _entries():
+    lines = [
+        (0.0, 2.2, '那天晚上他第一次说出真相。'),
+        (2.4, 5.0, '原来钥匙一直在抽屉里。'),
+        (5.4, 8.2, '她听完以后决定离开。'),
+        (12.0, 15.1, '三年后他们在车站重逢。'),
+        (15.3, 18.4, '他道歉，她没有说话。'),
+        (18.6, 22.0, '火车开走的时候雨停了。'),
+    ]
+    return [{'start': start, 'end': end, 'text': text} for start, end, text in lines]
+
+
+def _llm(prompt: str) -> str:
+    if '因果关系' in prompt:
+        return json.dumps({
+            'logline': '他说出真相，她离开，多年后两人在雨里重逢。',
+            'characters': [
+                {'name': '他', 'description': '隐瞒了钥匙的人'},
+                {'name': '她', 'description': '听到真相后离开'},
+            ],
+            'links': [
+                {'id': 'b1', 'caused_by': [], 'cause_of': ['b2', 'ghost']},
+                {'id': 'b2', 'caused_by': ['b1'], 'cause_of': ['b3']},
+                {'id': 'missing', 'caused_by': ['b1'], 'cause_of': []},
+            ],
+        }, ensure_ascii=False)
+    beats = []
+    if '说出真相' in prompt:
+        beats.append({
+            'summary': '他说出藏起的真相',
+            'key_quote': '说出真相',
+            'start_quote': '那天晚上他第一次说出真相',
+            'end_quote': '原来钥匙，一直在抽屉里',
+            'role': 'setup',
+            'importance': 0.62,
+            'highlights': ['真相'],
+            'start': 9999,
+            'end': 10000,
+        })
+    if '决定离开' in prompt:
+        beats.append({
+            'summary': '幻觉拍点',
+            'key_quote': '这句话根本不在字幕里',
+            'start_quote': '这句话根本不在字幕里',
+            'end_quote': '另一句也不存在',
+            'role': 'climax',
+            'importance': 0.99,
+            'start': 1,
+            'end': 2,
+        })
+        beats.append({
+            'summary': '她决定离开',
+            'key_quote': '决定离开',
+            'start_quote': '她听完以后决定离开',
+            'end_quote': '她听完以后决定离开',
+            'role': 'climax',
+            'importance': 0.91,
+            'highlights': ['离开'],
+            'start': 0,
+            'end': 1,
+        })
+    if '车站重逢' in prompt:
+        beats.append({
+            'summary': '车站重逢后雨停了',
+            'key_quote': '雨停了',
+            'start_quote': '三年后他们在车站重逢',
+            'end_quote': '火车开走的时候雨停了',
+            'role': 'resolution',
+            'importance': 0.74,
+            'start': 4,
+            'end': 9,
+        })
+    return json.dumps({'beats': beats}, ensure_ascii=False)
+
+
+def test_story_map_aligns_quotes_and_drops_hallucinated_timestamps():
+    story = build_story_map(_entries(), llm=_llm, window=WindowSize(600, 20, 8000, 'test'))
+    assert story.source == 'llm'
+    assert story.logline.startswith('他说出真相')
+    assert [item.name for item in story.characters] == ['他', '她']
+    assert [beat.summary for beat in story.beats] == [
+        '他说出藏起的真相',
+        '她决定离开',
+        '车站重逢后雨停了',
+    ]
+    opening = story.beats[0]
+    assert opening.start == pytest.approx(0.0)
+    assert opening.end == pytest.approx(5.0)
+    assert opening.start < 30
+    leaving = story.beats[1]
+    assert leaving.start == pytest.approx(5.4)
+    assert leaving.end == pytest.approx(8.2)
+    ending = story.beats[2]
+    assert ending.start == pytest.approx(12.0)
+    assert ending.end == pytest.approx(22.0)
+    assert '幻觉' not in ' '.join(beat.summary for beat in story.beats)
+    by_id = {beat.id: beat for beat in story.beats}
+    assert by_id['b1'].cause_of == ['b2']
+    assert 'ghost' not in by_id['b1'].cause_of
+    assert by_id['b2'].caused_by == ['b1']
+    assert by_id['b2'].cause_of == ['b3']
+    assert story.highlights[0] == 'b2'
+    assert all(beat.start < 100 for beat in story.beats)
+
+
+def test_story_map_windows_cover_a_long_transcript_without_raw_timestamps():
+    story = build_story_map(_entries(), llm=_llm, window=WindowSize(6, 1, 400, 'test'))
+    assert len(story.beats) >= 2
+    assert story.beats == sorted(story.beats, key=lambda beat: beat.start)
+    assert {beat.id for beat in story.beats} == {f'b{i}' for i in range(1, len(story.beats) + 1)}
+    assert all(0 <= beat.start < beat.end <= 22.5 for beat in story.beats)
+
+
+def test_story_map_falls_back_to_transcript_when_the_model_returns_nothing():
+    story = build_story_map(_entries(), llm=lambda _prompt: '{}', window=WindowSize(600, 20, 8000, 'test'))
+    assert story.source == 'transcript'
+    assert story.beats
+    assert story.beats[0].start == pytest.approx(0.0)
+    assert story.beats[-1].end == pytest.approx(22.0)
+    assert story.logline
+
+
+def test_empty_transcript_is_refused():
+    from backend.core.failure_codes import UserFacingError
+    with pytest.raises(UserFacingError):
+        build_story_map([], llm=_llm)
+
+
+def _story_for_plan() -> StoryMap:
+    beats = [
+        StoryBeat(id='b1', act='act1', role='setup', summary='铺垫', key_quote='开始', start=0, end=10, start_row=0, end_row=1, importance=0.4),
+        StoryBeat(id='b2', act='act2', role='rising', summary='发展', key_quote='推进', start=20, end=40, start_row=2, end_row=3, importance=0.55),
+        StoryBeat(id='b3', act='act2', role='climax', summary='高潮对峙', key_quote='对峙', start=50, end=70, start_row=4, end_row=5, importance=0.95),
+        StoryBeat(id='b4', act='act3', role='resolution', summary='收束', key_quote='结束', start=80, end=95, start_row=6, end_row=7, importance=0.6),
+    ]
+    return StoryMap(logline='一个人走向对峙，然后收束。', beats=beats, highlights=['b3', 'b4', 'b2', 'b1'], duration_sec=95)
+
+
+def test_rough_cut_orders_and_keeps_one_copy_of_each_beat():
+    story = _story_for_plan()
+    chrono = plan_rough_cut(story, target_duration=90, order='chronological')
+    assert [segment.beat_id for segment in chrono.segments] == ['b1', 'b2', 'b3', 'b4']
+    cold = plan_rough_cut(story, target_duration=90, order='cold_open')
+    assert cold.segments[0].beat_id == 'b3'
+    assert cold.segments[0].scene_role == 'hook'
+    assert [segment.beat_id for segment in cold.segments] == ['b3', 'b1', 'b2', 'b4']
+    assert len({segment.beat_id for segment in cold.segments}) == len(cold.segments)
+    custom = plan_rough_cut(story, target_duration=90, order='custom', beat_ids=['b4', 'b1', 'b4', 'nope'])
+    assert [segment.beat_id for segment in custom.segments] == ['b4', 'b1']
+    with pytest.raises(Exception, match='所选情节'):
+        plan_rough_cut(story, target_duration=90, order='custom', beat_ids=['nope'])
+
+
+def test_rough_cut_snaps_to_sentence_bounds_and_drops_overlap():
+    rows = [
+        (0.0, 3.0, '他开始解释这件事'),
+        (3.2, 6.4, '钥匙其实一直在抽屉里。'),
+        (8.0, 12.0, '第一段完整地说完了。'),
+        (10.0, 16.0, '第二段也完整地说完了。'),
+    ]
+    story = StoryMap(
+        logline='两段重叠的话',
+        beats=[
+            StoryBeat(id='b1', role='setup', summary='没说完的解释', key_quote='解释', start=0.2, end=3.0, start_row=0, end_row=0, importance=0.7),
+            StoryBeat(id='b2', role='rising', summary='第一段', key_quote='第一段', start=8, end=12, start_row=2, end_row=2, importance=0.8),
+            StoryBeat(id='b3', role='climax', summary='第二段', key_quote='第二段', start=10, end=16, start_row=3, end_row=3, importance=0.9),
+        ],
+        duration_sec=16,
+    )
+    plan = plan_rough_cut(story, target_duration=40, order='chronological', rows=rows)
+    opening = next(segment for segment in plan.segments if segment.beat_id == 'b1')
+    assert opening.end >= 6.0
+    intervals = sorted((segment.start, segment.end) for segment in plan.segments)
+    for earlier, later in zip(intervals, intervals[1:]):
+        assert earlier[1] <= later[0] + 0.05
+    assert sum(segment.end - segment.start for segment in plan.segments) <= 40 * 1.2
+
+
+def test_instruction_selects_known_ids_and_keeps_chronological_order():
+    story = _story_for_plan()
+
+    def llm(prompt: str) -> str:
+        assert '保留结尾' in prompt
+        assert '9999' not in prompt
+        return '{"beat_ids":["b4","b2","made-up"]}'
+
+    plan = plan_rough_cut(
+        story, target_duration=90, order='chronological', instruction='保留结尾', llm=llm,
+    )
+    assert [segment.beat_id for segment in plan.segments] == ['b2', 'b4']
+
+
+def test_rough_cut_respects_target_duration():
+    beats = [
+        StoryBeat(id=f'b{i}', role='rising', summary=f'段{i}', key_quote=f'段{i}', start=i * 20, end=i * 20 + 15, start_row=i, end_row=i, importance=score)
+        for i, score in enumerate((0.9, 0.5, 0.4, 0.3), start=1)
+    ]
+    story = StoryMap(logline='取舍', beats=beats, duration_sec=80)
+    plan = plan_rough_cut(story, target_duration=20, order='chronological')
+    total = sum(segment.end - segment.start for segment in plan.segments)
+    assert plan.segments
+    assert total <= 20 * 1.15 + 0.2
+    assert len(plan.segments) < 4
+
+
+def test_draft_conversion_adds_narrative_roles_without_breaking_old_roles():
+    story = _story_for_plan()
+    plan = plan_rough_cut(story, target_duration=90, order='cold_open')
+    draft = draft_from_plan(plan, title='完整剧情粗剪')
+    assert draft.origin == 'rough_cut'
+    assert [scene.role for scene in draft.scenes] == ['hook', 'intro', 'body', 'outro']
+    assert len(draft.scenes) > 1
+    reloaded = Draft.model_validate(draft.model_dump())
+    assert [scene.role for scene in reloaded.scenes] == ['hook', 'intro', 'body', 'outro']
+    legacy = Draft(
+        id='legacy',
+        title='单镜头',
+        scenes=[Scene(id='s1', role='main', start=0, end=2), Scene(id='s2', role='hook', start=3, end=5)],
+    )
+    assert [scene.role for scene in legacy.scenes] == ['main', 'hook']
+    with pytest.raises(ValidationError):
+        Scene(id='bad', role='teaser', start=0, end=1)
+    with pytest.raises(ValidationError):
+        RoughCutRequest(target_duration=90, order='chronological', extra=True)
+
+
+def test_rough_cut_draft_exports_to_jianying_as_contiguous_scenes(tmp_path):
+    from backend.services.studio import nle_export
+
+    draft = Draft(
+        id='rough1',
+        title='完整剧情粗剪',
+        origin='rough_cut',
+        subtitles=True,
+        scenes=[
+            Scene(id='rc01', role='hook', label='冷开场', start=40, end=48, evidence='高潮'),
+            Scene(id='rc02', role='intro', label='开端', start=0, end=8, evidence='开端'),
+            Scene(id='rc03', role='body', label='发展', start=12, end=22, evidence='发展'),
+            Scene(id='rc04', role='climax', label='高潮', start=50, end=58, evidence='再起'),
+            Scene(id='rc05', role='outro', label='收束', start=70, end=78, evidence='结束'),
+        ],
+    )
+    source = tmp_path / 'story.mp4'
+    source.write_bytes(b'fake')
+    ir = nle_export.build_nle_ir(
+        'proj-story',
+        draft,
+        source,
+        {'width': 1920, 'height': 1080, 'fps': 30.0, 'duration': 90},
+        fallback_cues=[(14.0, 18.0, '发展这一句留在成片里'), (1.0, 3.0, '开端字幕')],
+    )
+    assert [scene.role for scene in ir.scenes] == ['hook', 'main', 'main', 'main', 'main']
+    assert ir.scenes[0].label.startswith('[HOOK]')
+    cursor = 0.0
+    for scene, source_span in zip(ir.scenes, [(40, 48), (0, 8), (12, 22), (50, 58), (70, 78)], strict=True):
+        assert scene.source_start == pytest.approx(source_span[0])
+        assert scene.source_end == pytest.approx(source_span[1])
+        assert scene.clip_start == pytest.approx(cursor)
+        cursor = scene.clip_end
+    assert ir.total_duration == pytest.approx(cursor)
+    body_cue = next(cue for cue in ir.cues if '发展' in cue.text)
+    assert body_cue.clip_start == pytest.approx(8 + 8 + (14 - 12))
+    files = nle_export.render_jianying_draft(ir, target_app='jianying')
+    content = json.loads(files['draft_content.json'])
+    segments = content['tracks'][0]['segments']
+    assert len(segments) == 5
+    assert segments[0]['source_timerange']['start'] == 40_000_000
+    assert segments[0]['target_timerange']['start'] == 0
+    assert segments[1]['target_timerange']['start'] == segments[0]['target_timerange']['duration']
+    assert content['duration'] == int(round(ir.total_duration * 1_000_000))
+
+
+@pytest.fixture
+def api(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.api.v1.studio import router
+    from backend.core import database
+    from backend.models import Base
+    from backend.models.project import Project, ProjectStatus
+    from backend.services.studio import store
+
+    root = store.directory('p1')
+    root.mkdir(parents=True, exist_ok=True)
+    raw = root / 'raw'
+    raw.mkdir(exist_ok=True)
+    (raw / 'input.mp4').write_bytes(b'not-a-real-video')
+    (raw / 'input.srt').write_text(
+        '1\n00:00:00,000 --> 00:00:02,200\n那天晚上他第一次说出真相。\n\n'
+        '2\n00:00:02,400 --> 00:00:05,000\n原来钥匙一直在抽屉里。\n\n'
+        '3\n00:00:05,400 --> 00:00:08,200\n她听完以后决定离开。\n\n'
+        '4\n00:00:12,000 --> 00:00:15,100\n三年后他们在车站重逢。\n\n'
+        '5\n00:00:15,300 --> 00:00:18,400\n他道歉，她没有说话。\n\n'
+        '6\n00:00:18,600 --> 00:00:22,000\n火车开走的时候雨停了。\n',
+        encoding='utf-8',
+    )
+    engine = create_engine('sqlite:///' + str(tmp_path / 'api.sqlite'), connect_args={'check_same_thread': False})
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    monkeypatch.setattr(database, 'SessionLocal', sessions)
+    with sessions() as db:
+        db.add(Project(id='p1', name='Story', status=ProjectStatus.COMPLETED, video_path=str(raw / 'input.mp4')))
+        db.commit()
+
+    def get_db():
+        with sessions() as db:
+            yield db
+
+    app = FastAPI()
+    app.include_router(router, prefix='/studio')
+    app.dependency_overrides[database.get_db] = get_db
+    monkeypatch.setattr('backend.services.studio.intelligence._probe', lambda _path: {'duration': 30, 'width': 320, 'height': 180})
+    monkeypatch.setattr('backend.services.studio.story_map.default_llm', _llm)
+    monkeypatch.setattr('backend.services.studio.rough_cut.default_llm', _llm)
+    queued = []
+
+    def submit(fn, *args, **kwargs):
+        queued.append((fn, args, kwargs))
+
+        class _Done:
+            def result(self):
+                return None
+
+        return _Done()
+
+    monkeypatch.setattr('backend.services.studio.jobs.executor.submit', submit)
+    with TestClient(app) as client:
+        yield client, queued
+    engine.dispose()
+
+
+def test_story_map_and_rough_cut_api(api):
+    client, queued = api
+    assert client.get('/studio/p1/story-map').json()['status'] == 'idle'
+    assert client.post('/studio/missing/story-map').status_code == 404
+    started = client.post('/studio/p1/story-map')
+    assert started.status_code == 200, started.text
+    body = started.json()
+    assert body['status'] == 'running'
+    assert body['run_id']
+    again = client.post('/studio/p1/story-map')
+    assert again.status_code == 200
+    assert again.json()['run_id'] == body['run_id']
+    assert len(queued) == 1
+    waiting = client.post('/studio/p1/rough-cut', json={'target_duration': 60, 'order': 'cold_open'})
+    assert waiting.status_code == 422
+    queued[0][0](*queued[0][1])
+    story = client.get('/studio/p1/story-map').json()
+    assert story['status'] == 'completed'
+    assert story['beats'][0]['start'] == pytest.approx(0.0)
+    assert story['beats'][0]['end'] < 30
+    assert 'instance' not in story
+    created = client.post('/studio/p1/rough-cut', json={
+        'target_duration': 80,
+        'order': 'cold_open',
+        'instruction': '',
+        'title': '雨夜里的重逢',
+    })
+    assert created.status_code == 200, created.text
+    draft = created.json()
+    assert draft['origin'] == 'rough_cut'
+    assert draft['title'] == '雨夜里的重逢'
+    assert len(draft['scenes']) >= 2
+    assert draft['scenes'][0]['role'] == 'hook'
+    assert [scene['role'] for scene in draft['scenes']].count('hook') == 1
+    workspace = client.get('/studio/p1').json()
+    assert any(item['id'] == draft['id'] for item in workspace['drafts'])
+    assert workspace['story_map']['status'] == 'completed'
+    rejected = client.post('/studio/p1/rough-cut', json={'target_duration': 80, 'order': 'sideways'})
+    assert rejected.status_code == 422
+
+
+def test_story_map_job_records_failure(api, monkeypatch):
+    client, queued = api
+
+    def boom(_prompt: str) -> str:
+        raise RuntimeError('provider down')
+
+    monkeypatch.setattr('backend.services.studio.story_map.default_llm', boom)
+    # A raising model still has a transcript fallback, so the job completes from the subtitles.
+    started = client.post('/studio/p1/story-map')
+    assert started.status_code == 200
+    queued[-1][0](*queued[-1][1])
+    story = client.get('/studio/p1/story-map').json()
+    assert story['status'] == 'completed'
+    assert story['source'] == 'transcript'
+    assert story['beats']
+
+
+def test_persisted_story_map_survives_reread(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import store
+    from backend.services.studio.story_map import get_story_map
+
+    store.directory('p1').mkdir(parents=True)
+    story = build_story_map(_entries(), llm=_llm, window=WindowSize(600, 20, 8000, 'test'))
+    payload = story.model_dump()
+    payload['run_id'] = 'run-1'
+
+    def mutate(data):
+        data['story_map'] = payload
+
+    store.change('p1', mutate)
+    loaded = get_story_map('p1')
+    assert loaded['logline'] == story.logline
+    assert len(loaded['beats']) == len(story.beats)
+    assert Path(store.directory('p1') / 'metadata' / 'studio.json').is_file()

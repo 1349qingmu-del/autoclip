@@ -34,7 +34,41 @@ export interface AutoFrameResult { window_fraction: number; scenes: { id: string
 export type FrameMode = 'crop' | 'fit'
 /** One shot of a scene: from `start` (seconds into the scene) until the next point. `fit` shows the whole frame. `ease` is how long the pan into this crop takes; 0 is a cut. */
 export interface CropPoint { start: number; crop_x: number; mode?: FrameMode; ease?: number }
-export interface Scene { framing_source?: 'auto' | 'manual' | null; framing_adjusted?: boolean; role?: 'main' | 'hook' | null; id: string; label: string; start: number; end: number; evidence: string; crop_x?: number | null; crop_track?: CropPoint[] | null }
+export type SceneRole = 'main' | 'hook' | 'intro' | 'body' | 'climax' | 'outro'
+export interface Scene { framing_source?: 'auto' | 'manual' | null; framing_adjusted?: boolean; role?: SceneRole | null; id: string; label: string; start: number; end: number; evidence: string; crop_x?: number | null; crop_track?: CropPoint[] | null }
+export type StoryBeatRole = 'hook' | 'setup' | 'rising' | 'turn' | 'climax' | 'falling' | 'resolution' | 'aside'
+export interface StoryCharacter { name: string; description?: string }
+export interface StoryBeat {
+  id: string
+  act: 'act1' | 'act2' | 'act3'
+  role: StoryBeatRole
+  summary: string
+  key_quote: string
+  start: number
+  end: number
+  start_row?: number
+  end_row?: number
+  cause_of: string[]
+  caused_by: string[]
+  importance: number
+  highlights?: string[]
+}
+export interface StoryMap {
+  version: 1
+  status: 'idle' | 'running' | 'completed' | 'failed'
+  run_id?: string
+  source?: 'llm' | 'transcript' | ''
+  logline: string
+  characters: StoryCharacter[]
+  beats: StoryBeat[]
+  highlights: string[]
+  language?: string
+  genre?: string
+  duration_sec?: number
+  error?: string
+  updated_at?: string
+}
+export type RoughCutOrder = 'chronological' | 'cold_open' | 'custom'
 /** Index of the track point covering `time` (absolute seconds), or -1 without a track. */
 export function shotIndexAt(scene: Scene | undefined, time: number): number {
   const track = scene?.crop_track || []
@@ -204,6 +238,7 @@ export interface Workspace {
   /** Live pipeline resume hint from workspace(); FailureActions retry copy. */
   resume_point?: { point: string; label: string } | null
   analysis: null | { run_id?: string; status: 'running' | 'awaiting_confirmation' | 'completed' | 'failed'; phase?: 'screening' | 'production' | 'rendering'; message?: string; percent?: number; progress_percent?: number; progress_stage?: string; progress_approximate?: boolean; progress_since?: number; progress_message?: string; created_at?: string; error?: string; error_code?: string; upstream_error_type?: string; failure_stage?: string; billable_calls_before_failure?: number; quota_precheck?: 'skipped' | 'ok' | 'exhausted' | 'unavailable'; provider?: string; coverage?: { duration?:number; note?: string; sample_interval?: number }; outcome?: 'completed' | 'partial' | 'failed' }
+  story_map?: StoryMap | null
 }
 export const languages = [{ value: 'source', label: '原语言' }, { value: 'zh', label: '简体中文' }, { value: 'en', label: 'English' }, { value: 'ja', label: '日本語' }, { value: 'fa', label: 'فارسی' }] as const
 export const emptyWorkspace: Workspace = { drafts: [], events: [], jobs: [], analysis: null }

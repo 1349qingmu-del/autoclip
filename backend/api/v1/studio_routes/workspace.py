@@ -21,6 +21,7 @@ from backend.services.studio.models import (
     RegeneratePostCopyRequest,
     Scene,
 )
+from backend.services.studio.rough_cut import RoughCutRequest
 
 router = APIRouter()
 
@@ -213,6 +214,35 @@ def analyze_again(project_id: str, db: Session = Depends(get_db)):
         s.call(preflight.check, preflight.ResolvedInputs(video, video.parent / "input.srt", entry="studio", goal=prefs.goal))
     run_id = s.call(s.jobs.inspect_project, project_id, prefs, url, (project.processing_config or {}).get("creative_browser"))
     return {"ok": True, "analysis_run_id": run_id}
+
+
+@router.post("/{project_id}/story-map")
+def start_story_map(project_id: str, db: Session = Depends(get_db)):
+    """Read the full transcript and store a quote-aligned story map. Returns while the job runs."""
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio import story_map
+
+    return s.call(story_map.start_story_map, project_id)
+
+
+@router.get("/{project_id}/story-map")
+def read_story_map(project_id: str, db: Session = Depends(get_db)):
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio import story_map
+
+    return s.call(story_map.get_story_map, project_id)
+
+
+@router.post("/{project_id}/rough-cut")
+def create_rough_cut(project_id: str, body: RoughCutRequest, db: Session = Depends(get_db)):
+    """Turn the saved story map into one multi-scene Studio draft."""
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.rough_cut import create_draft
+
+    return s.call(create_draft, project_id, body)
 
 
 class RetryCommand(BaseModel):

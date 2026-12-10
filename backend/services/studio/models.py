@@ -87,7 +87,9 @@ class Scene(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     id: str = Field(pattern=r'^[a-zA-Z0-9_-]+$', min_length=1, max_length=100)
     label: str = Field(default='片段', max_length=120)
-    role: Literal['main', 'hook'] | None = None
+    # `main` / `hook` are the original single-clip roles. Narrative rough cuts also use
+    # intro / body / climax / outro. Export and hook picking treat every non-hook role as body.
+    role: Literal['main', 'hook', 'intro', 'body', 'climax', 'outro'] | None = None
     start: float = Field(ge=0)
     end: float = Field(gt=0)
     evidence: str = Field(default='', max_length=1000)

@@ -39,7 +39,9 @@ import { followOutputLeave } from './overrides'
 import FailureHint from '../diagnostics/FailureHint'
 import { nextLiveFailure } from '../diagnostics/failureHintPolicy'
 
+import StoryMapPanel from './editor/StoryMapPanel'
 import './studio.css'
+import './editor/styles/workbench-inspector.css'
 import './quick-output.css'
 
 const REPLAY_SOURCE_LABELS: Record<string, string> = {
@@ -365,6 +367,13 @@ export default function StudioResults({ project, onReload }: { project: Project;
     {(managed || !!workspace.plan) && !automatic && workspace.analysis?.status === 'awaiting_confirmation' && workspace.plan &&
       <PlanSummary key={workspace.plan.id} projectId={project.id} plan={workspace.plan} remake
         status={workspace.analysis.status} onChanged={refresh} />}
+    <section className="studio-story-page">
+      <StoryMapPanel
+        projectId={project.id}
+        onSeek={beat => setPreview({ id: beat.id, label: beat.summary, start: beat.start, end: beat.end, evidence: beat.key_quote })}
+        onDraft={draft => navigate(`/project/${project.id}/studio/${draft.id}`)}
+      />
+    </section>
     {automatic && workspace.generation?.skipped?.map(item=><p key={item.strategy_id} className="studio-output-hint">{t('未生成 {{platform}}：{{reason}}', { platform: platformLabel(item.strategy_id), reason: t(item.reason) })}</p>)}
     {!(workspace.analysis?.status==='awaiting_confirmation' && !variants.length && !workspace.drafts.length && !project.clips?.length && !project.collections?.length) && <Section title={t("剪辑与成片")} count={project.clipsIncomplete && !automatic && !showDraftList ? undefined : resultCount} description={[REPLAY_SOURCE_LABELS[workspace.import_source || (workspace.material_origin === 'obs' ? 'obs' : '')], automatic ? ((incompletePackaging || shortHighlightsOnly || (workspace.generation?.status === 'completed' && (workspace.generation?.not_redone_failed_count ?? 0) > 0)) ? generationDescription : undefined) : showDraftList ? (sourceDuration != null ? t('原素材 {{duration}}', { duration: fmtDuration(sourceDuration) }) : undefined) : undefined].filter(Boolean).join(' · ') || undefined} right={<div className="studio-actions">
         {automatic && workspace.plan?.content_type === 'gameplay' && <GameplayReview key={project.id} projectId={project.id} variants={variants} drafts={workspace.drafts} />}

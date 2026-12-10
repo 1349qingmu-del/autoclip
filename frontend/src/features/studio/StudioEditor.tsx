@@ -8,7 +8,7 @@ import { studioApi } from './api'
 import StudioPublishPreview from './StudioPublishPreview'
 import { outputAnalytics } from './outputVariantPublish'
 import ExportCover from './ExportCover'
-import { Draft } from './types'
+import { Draft, moveScene } from './types'
 import { useFlag } from '../../analytics/flags'
 import { effectiveSubtitles } from './subtitleState'
 import { buildTimeline } from './editor/virtualTimeline'
@@ -315,6 +315,11 @@ function Editor({ projectId, draftId }: { projectId: string; draftId: string }) 
                 const nextScenes = draft.scenes.filter((_, i) => i !== idx)
                 dispatch({ type: 'REPLACE_DRAFT', draft: { ...draft, scenes: nextScenes }, selectedScene: Math.max(0, idx - 1) })
               }}
+              onMoveScene={(index, delta) => {
+                const next = moveScene(draft, index, delta)
+                if (next === draft) return
+                dispatch({ type: 'REPLACE_DRAFT', draft: next, selectedScene: index + delta })
+              }}
             />}
           </section>
 
@@ -348,6 +353,12 @@ function Editor({ projectId, draftId }: { projectId: string; draftId: string }) 
             onTrimLastCue={trimLastCue}
             otherDraftCount={otherDraftCount}
             onApplyCaptionStyleToProject={handleApplyCaptionStyleToProject}
+            projectId={projectId}
+            onSeekStory={time => playback.seekSourceTime(time)}
+            onRoughCut={next => {
+              refresh()
+              navigate(`/project/${projectId}/studio/${next.id}`)
+            }}
           />
         </div>
       </fieldset>
