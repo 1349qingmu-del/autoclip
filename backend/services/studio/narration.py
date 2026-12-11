@@ -216,9 +216,9 @@ def _subtitle_block(rows) -> str:
     return '\n'.join(lines)
 
 
-_EXAMPLE = '婚礼进行到一半，新娘把戒指当众扔了回去。原来那笔债是她弟弟替他还的，她不是来结婚的。'
-
 _EMPTY_TALK = ('似乎', '逐渐意识到', '或许', '改变命运', '出现转机', '十分欣赏', '故意装傻')
+# A previous prompt used this other story as a style sample. qwen3 copied it into the script.
+_LEAKED_EXAMPLE = ('婚礼进行到一半', '戒指当众', '她不是来结婚的', '那笔债是她弟弟')
 
 
 def _write_prompt(block: str, style: str, style_prompt: str, low: int, high: int, *, simplified: bool) -> str:
@@ -226,11 +226,9 @@ def _write_prompt(block: str, style: str, style_prompt: str, low: int, high: int
     return (
         '你是短视频影视解说博主。根据下面按时间排列的全部字幕，写一篇连贯的剧情解说口播。\n'
         f'风格：{_guide(style, style_prompt)}\n'
-        '模仿这个讲法，不要模仿它的情节：\n'
-        f'{_EXAMPLE}\n'
-        '开头用一句钩子，从第一行字幕讲起，不要跳过开头的具体事件。再用第三人称讲清后面的冲突、转折和结果。\n'
-        '把对白改写成叙述。不要照抄字幕原句，不要把对白按顺序粘成一篇。每句都要讲一件字幕里发生的事。\n'
-        '不要写空话：似乎、逐渐意识到、或许、改变命运、出现转机。\n'
+        '开头用一句钩子。从第一行字幕讲起，不要跳过开头。交代主人公是谁、发生了什么，再按故事顺序讲清起因、冲突、转折和结果。\n'
+        '用第三人称把对白改写成叙述。不要照抄字幕原句，不要把对白按顺序粘成一篇。每句都要讲一件字幕里发生的事。\n'
+        '不要写空话：似乎、逐渐意识到、或许、改变命运、出现转机。不要重复同一句。\n'
         '人名必须和字幕里的一致，不要新造名字，不要编造字幕里没有的情节。\n'
         f'{script}'
         f'大约 {low} 到 {high} 个字。\n'
@@ -329,14 +327,18 @@ def _cjk_grams(text: str) -> set[str]:
 
 
 def subtitle_overlap(narration: str, source: str) -> float:
-    """Share of the narration's character pairs that already sit in the subtitles.
+    """Share of the narration's character pairs, counted in order, that already sit in the subtitles.
 
-    A pasted dialogue scores near 1. A retelling keeps names and a few facts, not most pairs.
+    Repeated invented lines drag this down. A pasted dialogue scores near 1.
     """
-    narration_grams = _cjk_grams(narration)
-    if not narration_grams:
+    compact = re.sub(r'[^\u4e00-\u9fff0-9A-Za-z]', '', narration or '')
+    if len(compact) < 2:
         return 0.0
-    return len(narration_grams & _cjk_grams(source)) / len(narration_grams)
+    known = _cjk_grams(source)
+    if not known:
+        return 0.0
+    hit = sum(1 for index in range(len(compact) - 1) if compact[index:index + 2] in known)
+    return hit / (len(compact) - 1)
 
 
 def _is_meta(text: str) -> bool:
@@ -362,6 +364,12 @@ def _commentary_problems(text: str, source: str, low: int, high: int, rows=None)
     overlap = subtitle_overlap(text, source)
     if overlap >= 0.62:
         problems.append(f'大半是字幕对白拼接（重合 {overlap:.0%}）')
+    if length >= 40 and overlap < 0.18:
+        problems.append(f'大半对不上字幕（只有 {overlap:.0%} 能在字幕里找到），是编造')
+    if any(phrase in text for phrase in _LEAKED_EXAMPLE):
+        problems.append('写进了别的故事')
+    if _has_repeated_sentence(text):
+        problems.append('同一句反复出现')
     if looks_like_plot_label(text):
         problems.append('在给片段下评论，而不是讲故事')
     if any(phrase in text for phrase in _EMPTY_TALK):
@@ -380,8 +388,53 @@ def _commentary_problems(text: str, source: str, low: int, high: int, rows=None)
 
 
 def _sentences(script: str) -> list[str]:
-    parts = re.findall(r'[^。！？!?]+[。！？!?]?', script.strip())
-    return [part.strip() for part in parts if part.strip()]
+    """Split on sentence ends, but not inside quotation marks."""
+    opens = set('「『“')
+    closes = set('」』”')
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for char in (script or '').strip():
+        if char in opens:
+            depth += 1
+        elif char in closes:
+            depth = max(0, depth - 1)
+        elif char == '"':
+            depth = 0 if depth else 1
+        buf.append(char)
+        if depth == 0 and char in '。！？!?':
+            piece = ''.join(buf).strip()
+            if piece:
+                parts.append(piece)
+            buf = []
+    tail = ''.join(buf).strip()
+    if tail:
+        parts.append(tail)
+    merged: list[str] = []
+    for piece in parts:
+        if merged and piece[:1] in closes:
+            merged[-1] += piece
+        elif merged and spoken_len(piece) < 2:
+            merged[-1] += piece
+        else:
+            merged.append(piece)
+    return [piece for piece in merged if spoken_len(piece) >= 2]
+
+
+def _norm_sentence(text: str) -> str:
+    return re.sub(r'[^\u4e00-\u9fff0-9A-Za-z]', '', text or '')
+
+
+def _has_repeated_sentence(text: str) -> bool:
+    seen: dict[str, int] = {}
+    for piece in _sentences(text):
+        key = _norm_sentence(piece)
+        if len(key) < 8:
+            continue
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] >= 2:
+            return True
+    return False
 
 
 def _buckets(pieces: list[str], count: int) -> list[list[str]]:
@@ -536,7 +589,12 @@ def _parse_ranges(raw: str, sentence_count: int, row_count: int) -> list[tuple[i
             start = end = last
         ranges.append((start, end))
     starts = [item[0] for item in ranges]
+    if any(starts[index] < starts[index - 1] for index in range(1, len(starts))):
+        return None
     if sentence_count >= 3 and row_count >= 8 and len(set(starts)) <= 1:
+        return None
+    # A map that never leaves the opening does not cover the story.
+    if row_count >= 12 and ranges[-1][1] < int(row_count * 0.55):
         return None
     return ranges
 
@@ -651,7 +709,7 @@ def build_narration_plan(
 
     def unacceptable(text: str) -> bool:
         problems = problems_of(text)
-        marks = ('没有写成解说', '大半是字幕', '漏了开头', '空话', '没有钩子')
+        marks = ('没有写成解说', '大半是字幕', '大半对不上字幕', '写进了别的故事', '同一句反复', '漏了开头', '空话', '没有钩子')
         return (not text) or any(any(item.startswith(mark) for mark in marks) for item in problems)
 
     script = ''

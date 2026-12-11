@@ -87,8 +87,16 @@ def test_short_and_overlong_drafts_are_rewritten_to_the_target_length():
         {'start': 200, 'end': 230, 'text': '很多年以后两个人终于和解。'},
     ]
     low, high = spoken_bounds(90)
-    long_line = '他把误会怎么来的、中间怎么越扯越远、最后为什么又能坐到一起，按顺序讲给观众听，没有跳过开头。'
-    commentary = (long_line * 8)[:380]
+    commentary = (
+        '他们因为一句话起了误会，谁也没先把那句话收回去。这句话把两个人越推越远，中间隔了很久。'
+        '谁也不肯先低头，误会就一直放在那里。很多年以后，他们才重新坐到一起。'
+        '和解不是突然发生的，是那句话终于被说开了。从那一句误会开始，到很多年以后的和解，中间全是没人肯退的日子。'
+        '两个人把当初的那句话再讲了一遍，误会才松下来。最后他们和解，不是忘掉那句话，是把它讲完了。'
+        '后来他们又把误会的开头对齐，很多年以后的和解才算数。两个人都记得那句话是怎么出口的，也记得和解是谁先开口。'
+        '误会停在那句话上，和解停在很多年以后的那一次见面。没有人改口，所以那句话一直是误会的起点。'
+        '等他们把这句话讲完，很多年以后的和解才站得住。一句话造成的误会，要用把这句话说清楚来收场。'
+        '他们没有跳过开头，先讲那句话怎么变成误会。再讲很多年以后，两个人为什么还能和解。'
+    )
     calls = {'expand': 0, 'compress': 0, 'expand_prompt': ''}
 
     def llm(prompt: str) -> str:
@@ -544,6 +552,24 @@ def test_vague_synopsis_is_rewritten_and_picture_moves_forward():
     spread = _align_segments('开头发生了一件事。中间又起了冲突。最后才说出结果。', vague_rows)
     assert spread[0].start < spread[-1].start
     assert len({segment.beat_id for segment in spread}) == 3
+
+
+def test_repeated_and_invented_lines_are_rejected():
+    from backend.services.studio.narration import _commentary_problems, _parse_ranges, _sentences
+    source = '她被人砸晕。我刚不是死了吗。魂穿到乡下。摇摇要去学校。密码是她设计的。荣家和季家没有关系。'
+    wedding = (
+        '婚礼进行到一半，新娘把戒指当众扔了回去。她不是来结婚的，她是来还债的。'
+        '她不是为了爱情而来，而是为了还债。她不是来结婚的，她是来还债的。'
+    )
+    problems = _commentary_problems(wedding, source, 80, 200, rows=None)
+    assert any('别的故事' in item or '反复' in item or '对不上字幕' in item for item in problems)
+    quoted = '她冷静地解释：“我刚不是死了吗？”她转身离开。'
+    pieces = _sentences(quoted)
+    assert len(pieces) == 1
+    assert '我刚不是死了吗？' in pieces[0]
+    assert not pieces[0].startswith('”')
+    early = _parse_ranges('1 1-2\n2 3-4\n3 5-6\n4 7-8', 4, 40)
+    assert early is None
 
 
 def test_request_rejects_unknown_fields():
