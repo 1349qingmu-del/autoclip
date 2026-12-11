@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "샤오이",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "번인 자막 흐리게",
+  "studio.narration.blur_hint": "영상에 박힌 자막만 가립니다. 나머지 화면은 선명하게 둡니다.",
+  "studio.narration.blur_on": "켜기",
+  "studio.narration.blur_off": "끄기",
+  "studio.narration.blur_position": "위치",
+  "studio.narration.blur_higher": "위",
+  "studio.narration.blur_lower": "아래",
+  "studio.narration.blur_height": "높이",
+  "studio.narration.blur_thinner": "좁게",
+  "studio.narration.blur_thicker": "넓게",
+  "studio.narration.blur_auto": "자동으로",
+  "studio.narration.blur_auto_hint": "처음에는 자동으로 찾습니다. 슬라이더를 움직이면 그 위치와 높이로 흐립니다.",
   "studio.import.story_cut": "스토리 러프컷",
   "studio.import.story_cut_hint": "스토리를 정리하고 내레이션을 씁니다. 클립은 자동으로 만들지 않습니다."
 }

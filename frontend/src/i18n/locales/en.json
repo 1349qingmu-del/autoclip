@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Blur burned-in subtitles",
+  "studio.narration.blur_hint": "Hide subtitles already burned into the picture. The rest of the frame stays sharp.",
+  "studio.narration.blur_on": "On",
+  "studio.narration.blur_off": "Off",
+  "studio.narration.blur_position": "Position",
+  "studio.narration.blur_higher": "Higher",
+  "studio.narration.blur_lower": "Lower",
+  "studio.narration.blur_height": "Height",
+  "studio.narration.blur_thinner": "Thin",
+  "studio.narration.blur_thicker": "Thick",
+  "studio.narration.blur_auto": "Back to automatic",
+  "studio.narration.blur_auto_hint": "Automatic until you move a slider. After that, the blur follows the position and height you set.",
   "studio.import.story_cut": "Story rough cut",
   "studio.import.story_cut_hint": "Map the story and write narration. Clips are not generated."
 }

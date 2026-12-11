@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Ingebrande ondertitels vervagen",
+  "studio.narration.blur_hint": "Verbergt ondertitels die al in beeld staan. De rest van het kader blijft scherp.",
+  "studio.narration.blur_on": "Aan",
+  "studio.narration.blur_off": "Uit",
+  "studio.narration.blur_position": "Positie",
+  "studio.narration.blur_higher": "Hoger",
+  "studio.narration.blur_lower": "Lager",
+  "studio.narration.blur_height": "Hoogte",
+  "studio.narration.blur_thinner": "Dun",
+  "studio.narration.blur_thicker": "Dik",
+  "studio.narration.blur_auto": "Terug naar automatisch",
+  "studio.narration.blur_auto_hint": "Automatisch tot je een schuifje beweegt. Daarna volgt de vervaging de gekozen plek en hoogte.",
   "studio.import.story_cut": "Verhaal-ruwe cut",
   "studio.import.story_cut_hint": "Zet het verhaal uit en schrijft de voice-over. Maakt geen clips."
 }

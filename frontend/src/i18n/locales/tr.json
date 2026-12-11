@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Gömülü altyazıları bulanıklaştır",
+  "studio.narration.blur_hint": "Görüntüye gömülü altyazıları gizler. Karenin geri kalanı net kalır.",
+  "studio.narration.blur_on": "Açık",
+  "studio.narration.blur_off": "Kapalı",
+  "studio.narration.blur_position": "Konum",
+  "studio.narration.blur_higher": "Yukarı",
+  "studio.narration.blur_lower": "Aşağı",
+  "studio.narration.blur_height": "Yükseklik",
+  "studio.narration.blur_thinner": "İnce",
+  "studio.narration.blur_thicker": "Kalın",
+  "studio.narration.blur_auto": "Otomatiğe dön",
+  "studio.narration.blur_auto_hint": "Bir kaydırıcıyı oynatana kadar otomatiktir. Sonra bulanıklık seçtiğin konum ve yüksekliği izler.",
   "studio.import.story_cut": "Hikâye kaba kurgu",
   "studio.import.story_cut_hint": "Hikâyeyi çıkarır ve anlatımı yazar. Klip otomatik üretilmez."
 }

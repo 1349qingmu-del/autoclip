@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Eingebrannte Untertitel weichzeichnen",
+  "studio.narration.blur_hint": "Blendet Untertitel aus, die schon im Bild sind. Der Rest bleibt scharf.",
+  "studio.narration.blur_on": "An",
+  "studio.narration.blur_off": "Aus",
+  "studio.narration.blur_position": "Position",
+  "studio.narration.blur_higher": "Höher",
+  "studio.narration.blur_lower": "Tiefer",
+  "studio.narration.blur_height": "Höhe",
+  "studio.narration.blur_thinner": "Schmal",
+  "studio.narration.blur_thicker": "Breit",
+  "studio.narration.blur_auto": "Wieder automatisch",
+  "studio.narration.blur_auto_hint": "Automatisch, bis du einen Regler bewegst. Danach gilt die Position und Höhe, die du einstellst.",
   "studio.import.story_cut": "Story-Rohschnitt",
   "studio.import.story_cut_hint": "Ordnet die Story und schreibt die Erzählung. Es werden keine Clips erzeugt."
 }

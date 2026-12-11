@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "シャオイー",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "焼き込み字幕をぼかす",
+  "studio.narration.blur_hint": "映像に焼き付いた字幕だけを隠します。ほかの部分はそのままです。",
+  "studio.narration.blur_on": "オン",
+  "studio.narration.blur_off": "オフ",
+  "studio.narration.blur_position": "位置",
+  "studio.narration.blur_higher": "上",
+  "studio.narration.blur_lower": "下",
+  "studio.narration.blur_height": "高さ",
+  "studio.narration.blur_thinner": "細い",
+  "studio.narration.blur_thicker": "太い",
+  "studio.narration.blur_auto": "自動に戻す",
+  "studio.narration.blur_auto_hint": "最初は自動で探します。スライダーを動かすと、その位置と高さでぼかします。",
   "studio.import.story_cut": "物語の粗編",
   "studio.import.story_cut_hint": "物語を整理してナレーションを書きます。自動では切り出しません。"
 }

@@ -154,6 +154,13 @@
 .studio-narration-line audio, .studio-narration-player video { width: 100%; margin-top: 8px; border-radius: 12px; background: var(--ac-bg); }
 .studio-narration-player a { color: var(--ac-sub); font-size: 13px; }
 .studio-narration-script { white-space: pre-wrap; margin: 8px 0 12px; color: var(--ac-ink); font-size: 14px; line-height: 1.55; }
+.studio-narration-blur { margin: 4px 0 16px; padding-top: 12px; border-top: 1px solid var(--ac-line); }
+.studio-narration-blur-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.studio-narration-blur-head b { display: block; color: var(--ac-ink); font-size: 14px; font-weight: 500; }
+.studio-narration-blur-head p, .studio-narration-blur .studio-muted { margin: 4px 0 0; }
+.studio-narration-slider { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; color: var(--ac-sub); font-size: 12.5px; }
+.studio-narration-slider input[type=range] { width: 100%; accent-color: var(--ac-ink); }
+.studio-narration-slider-ends { display: flex; justify-content: space-between; color: var(--ac-muted); font-size: 12px; }
 .studio-narration-line .meta { border: 0; background: transparent; color: var(--ac-muted); text-align: left; padding: 0; cursor: pointer; font-size: 12.5px; }
 
 .studio-wb-inspector-tabs .ac-seg button {

@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Desfocar legendas gravadas",
+  "studio.narration.blur_hint": "Esconde as legendas que já estão na imagem. O resto do quadro continua nítido.",
+  "studio.narration.blur_on": "Ligado",
+  "studio.narration.blur_off": "Desligado",
+  "studio.narration.blur_position": "Posição",
+  "studio.narration.blur_higher": "Mais acima",
+  "studio.narration.blur_lower": "Mais abaixo",
+  "studio.narration.blur_height": "Altura",
+  "studio.narration.blur_thinner": "Fina",
+  "studio.narration.blur_thicker": "Larga",
+  "studio.narration.blur_auto": "Voltar ao automático",
+  "studio.narration.blur_auto_hint": "Fica automático até você mover um controle. Depois, o desfoque segue a posição e a altura escolhidas.",
   "studio.import.story_cut": "Rough cut da história",
   "studio.import.story_cut_hint": "Organiza a história e escreve a narração. Não gera clipes."
 }

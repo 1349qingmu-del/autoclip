@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "शियाओयी",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "बनी हुई उपशीर्षक धुंधली करें",
+  "studio.narration.blur_hint": "तस्वीर में पहले से लिखे उपशीर्षक छिपाता है। बाकी फ्रेम साफ रहता है।",
+  "studio.narration.blur_on": "चालू",
+  "studio.narration.blur_off": "बंद",
+  "studio.narration.blur_position": "स्थान",
+  "studio.narration.blur_higher": "ऊपर",
+  "studio.narration.blur_lower": "नीचे",
+  "studio.narration.blur_height": "ऊँचाई",
+  "studio.narration.blur_thinner": "पतली",
+  "studio.narration.blur_thicker": "मोटी",
+  "studio.narration.blur_auto": "फिर से स्वचालित",
+  "studio.narration.blur_auto_hint": "जब तक स्लाइडर न हिलाएँ, जगह अपने आप मिलती है। उसके बाद धुंधलापन आपकी जगह और ऊँचाई पर चलता है।",
   "studio.import.story_cut": "कथा रफ कट",
   "studio.import.story_cut_hint": "कथा सजाता है और कथन लिखता है। क्लिप अपने आप नहीं बनतीं।"
 }

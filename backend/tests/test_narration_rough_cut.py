@@ -11,6 +11,7 @@ import pytest
 from backend.core.failure_codes import UserFacingError
 from backend.services.studio.narration import NarrationRequest, build_narration_plan
 from backend.services.studio.narration_render import align_timeline, compile_mix, render_narrated_video, render_srt
+from backend.services.studio.subtitle_blur import BLUR_SIGMA
 from backend.services.studio.narration_render import TimedPiece
 from backend.services.studio.story_map import StoryBeat, StoryMap
 from backend.services.studio import tts
@@ -172,6 +173,12 @@ def test_mix_graph_ducks_voice_and_places_it_on_the_timeline():
     assert 'amix=inputs=2' in graph
     assert 'loudnorm=I=-14.0' in graph
     assert 'afade=t=in' in graph and 'afade=t=out' in graph
+    assert 'gblur' not in graph
+    blurred = compile_mix(pieces, has_source_audio=True, voice_inputs=[1, None], subtitle_band=(0.70, 0.20))
+    assert f'gblur=sigma={BLUR_SIGMA}' in blurred
+    assert 'split[vbase0]' in blurred and 'split[vbase1]' in blurred
+    assert 'volume=0.00' in blurred
+    assert blurred.count('gblur') == 2
     srt = render_srt([(0, 3.4, '他终于说出真相。'), (3.4, 7.4, '')])
     assert '他终于说出真相。' in srt
     assert srt.startswith('1\n')
@@ -209,7 +216,10 @@ def test_ffmpeg_smoke_mixes_voice_over_ducked_picture(tmp_path):
     ], check=True)
     pieces = [TimedPiece(1, 4, 1, 0.5, 3.5, 0, 0.15), TimedPiece(5, 8, 1, 0, 3, 3.5, 1)]
     output = tmp_path / 'cut.mp4'
-    render_narrated_video(video, pieces, [voice, None], output, has_source_audio=True)
+    rendered = render_narrated_video(video, pieces, [voice, None], output, has_source_audio=True)
+    assert f'gblur=sigma={BLUR_SIGMA}' in rendered['filtergraph']
+    assert rendered['blur_message']
+    assert rendered['blur_source'] in ('detected', 'fallback')
     probe = json.loads(subprocess.check_output([
         'ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-show_streams', '-of', 'json', str(output),
     ]))
@@ -280,12 +290,13 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setattr('backend.services.studio.narration.tts_synthesize', fake_tts)
 
     def fake_render(video, pieces, voice_paths, output, **kwargs):
+        queued['kwargs'].append(kwargs)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b'fake-mp4')
         return {'path': str(output), 'filtergraph': 'loudnorm=I=-14.0'}
 
     monkeypatch.setattr('backend.services.studio.narration.render_narrated_video', fake_render)
-    queued = {'plan': [], 'render': []}
+    queued = {'plan': [], 'render': [], 'kwargs': []}
 
     def submit_plan(fn, *args, **kwargs):
         queued['plan'].append((fn, args))
@@ -355,6 +366,8 @@ def test_narration_api_edits_script_then_renders(api):
     done = client.get('/studio/p1/narration').json()
     assert done['status'] == 'rendered'
     assert done['has_video'] is True
+    assert done['blur_subtitles'] is True
+    assert queued['kwargs'][0]['subtitle_blur'] is True
     spoken = next(segment for segment in done['segments'] if segment['audio_mode'] == 'narration' and segment['text'])
     assert spoken['has_audio'] is True
     video = client.get('/studio/p1/narration/video')
@@ -363,6 +376,23 @@ def test_narration_api_edits_script_then_renders(api):
     audio = client.get(f"/studio/p1/narration/audio/{spoken['id']}")
     assert audio.status_code == 200
     assert client.get('/studio/p1/narration/subtitles.srt').status_code == 200
+    same = [{'id': segment['id'], 'text': segment['text'], 'audio_mode': segment['audio_mode']} for segment in done['segments']]
+    blurred_off = client.put('/studio/p1/narration', json={
+        'segments': same, 'blur_subtitles': False, 'blur_custom': True, 'blur_top': 0.42, 'blur_height': 0.12,
+    })
+    assert blurred_off.status_code == 200, blurred_off.text
+    saved = blurred_off.json()
+    assert saved['blur_subtitles'] is False
+    assert saved['blur_top'] == pytest.approx(0.42, abs=0.02)
+    assert next(segment for segment in saved['segments'] if segment['id'] == spoken['id'])['has_audio'] is True
+    again = client.post('/studio/p1/narration/render')
+    assert again.status_code == 200, again.text
+    queued['render'][-1][0](*queued['render'][-1][1])
+    assert queued['kwargs'][-1]['subtitle_blur'] is False
+    edited_words = [{**segment, 'text': '这句话改过了。' if segment['id'] == spoken['id'] else segment['text']} for segment in same]
+    cleared = client.put('/studio/p1/narration', json={'segments': edited_words})
+    assert cleared.status_code == 200, cleared.text
+    assert next(segment for segment in cleared.json()['segments'] if segment['text'] == '这句话改过了。')['has_audio'] is False
     rejected = client.post('/studio/p1/narration', json={'style': 'custom', 'target_duration': 60, 'order': 'chronological', 'voice': 'zh-CN-YunxiNeural', 'speed': 1})
     assert rejected.status_code == 422
 

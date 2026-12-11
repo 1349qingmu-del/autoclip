@@ -14,6 +14,7 @@ from pathlib import Path
 
 from backend.core.failure_codes import UserFacingError
 from backend.services.studio.audio import LOUDNORM_TARGET
+from backend.services.studio.subtitle_blur import BLUR_SIGMA, resolve_subtitle_band
 
 logger = logging.getLogger(__name__)
 
@@ -160,8 +161,30 @@ def _fade(duration: float) -> float:
     return min(FADE_SEC, max(0.01, duration / 4))
 
 
-def compile_mix(pieces: list[TimedPiece], *, has_source_audio: bool, voice_inputs: list[int | None]) -> str:
-    """FFmpeg filtergraph. `voice_inputs[i]` is the input index of that line, or None."""
+def _blur_chain(index: int, top: float, height: float) -> str:
+    """Blur one horizontal band. The rest of the frame is the unfiltered split."""
+    y = f'trunc(ih*{top:.4f}/2)*2'
+    band = f'max(2\\,trunc(ih*{height:.4f}/2)*2)'
+    overlay_y = f'trunc(H*{top:.4f}/2)*2'
+    return (
+        f',split[vbase{index}][vsub{index}]'
+        f';[vsub{index}]crop=iw:{band}:0:{y},gblur=sigma={BLUR_SIGMA}[vblur{index}]'
+        f';[vbase{index}][vblur{index}]overlay=0:{overlay_y},format=yuv420p'
+    )
+
+
+def compile_mix(
+    pieces: list[TimedPiece],
+    *,
+    has_source_audio: bool,
+    voice_inputs: list[int | None],
+    subtitle_band: tuple[float, float] | None = None,
+) -> str:
+    """FFmpeg filtergraph. `voice_inputs[i]` is the input index of that line, or None.
+
+    `subtitle_band` is (top, height) as fractions of the frame. None leaves the
+    picture untouched.
+    """
     if not pieces or len(pieces) != len(voice_inputs):
         raise UserFacingError('没有可合成的解说片段')
     video_labels: list[str] = []
@@ -182,7 +205,10 @@ def compile_mix(pieces: list[TimedPiece], *, has_source_audio: bool, voice_input
         video += ',fps=30'
         if piece.pad > 0.02:
             video += f',tpad=stop_mode=clone:stop_duration={piece.pad:.3f}'
-        video += f',trim=duration={piece.output_duration:.3f},setpts=PTS-STARTPTS[v{index}]'
+        video += f',trim=duration={piece.output_duration:.3f},setpts=PTS-STARTPTS'
+        if subtitle_band is not None:
+            video += _blur_chain(index, subtitle_band[0], subtitle_band[1])
+        video += f'[v{index}]'
         lines.append(video)
         video_labels.append(f'[v{index}]')
         if has_source_audio:
@@ -243,6 +269,23 @@ def render_srt(cues: list[tuple[float, float, str]]) -> str:
     return '\n'.join(blocks)
 
 
+def _frame_size(video: Path) -> tuple[int, int]:
+    from backend.utils.ffmpeg_utils import get_ffprobe_path
+
+    try:
+        proc = subprocess.run(
+            [
+                get_ffprobe_path(), '-v', 'error', '-select_streams', 'v:0',
+                '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', str(video),
+            ],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        width, height = (proc.stdout or '').strip().split('x')
+        return max(2, int(width)), max(2, int(height))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 1080, 1920
+
+
 def render_narrated_video(
     video: Path,
     pieces: list[TimedPiece],
@@ -250,9 +293,17 @@ def render_narrated_video(
     output: Path,
     *,
     has_source_audio: bool | None = None,
+    subtitle_blur: bool = True,
+    subtitle_band: tuple[float, float] | None = None,
 ) -> dict:
-    """Encode one continuous narrated cut. Raises UserFacingError on failure."""
+    """Encode one continuous narrated cut. Raises UserFacingError on failure.
+
+    Burned-in subtitles are blurred by default. `subtitle_band` is a manual
+    (top, height) in fractions of the frame; without it the band is detected,
+    and a bottom strip is used when detection does not find one.
+    """
     from backend.services.studio.audio import has_audio
+    from backend.services.video_encoder import h264_args, run_with_fallback
     from backend.utils.ffmpeg_utils import get_ffmpeg_path
 
     if has_source_audio is None:
@@ -270,21 +321,40 @@ def render_narrated_video(
             next_input += 1
         else:
             voice_inputs.append(None)
-    graph = compile_mix(pieces, has_source_audio=bool(has_source_audio), voice_inputs=voice_inputs)
+    band = resolve_subtitle_band(
+        video,
+        pieces,
+        enabled=subtitle_blur,
+        custom=subtitle_band is not None,
+        top=None if subtitle_band is None else subtitle_band[0],
+        height=None if subtitle_band is None else subtitle_band[1],
+    )
+    graph = compile_mix(
+        pieces,
+        has_source_audio=bool(has_source_audio),
+        voice_inputs=voice_inputs,
+        subtitle_band=None if band is None else (band.top, band.height),
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     target = LOUDNORM_TARGET
     loud = f',loudnorm=I={target["I"]}:TP={target["TP"]}:LRA={target["LRA"]}'
+    width, height = _frame_size(video)
 
     def _run(graph_text: str) -> subprocess.CompletedProcess[str]:
-        cmd = [
-            *command,
-            '-filter_complex', graph_text,
-            '-map', '[vout]', '-map', '[aout]',
-            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-movflags', '+faststart',
-            str(output),
-        ]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+        def build(encoder_name: str) -> list[str]:
+            return [
+                *command,
+                '-filter_complex', graph_text,
+                '-map', '[vout]', '-map', '[aout]',
+                *h264_args(width, height, encoder_name),
+                '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-movflags', '+faststart',
+                str(output),
+            ]
+
+        def execute(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+
+        return run_with_fallback(build, execute)
 
     try:
         proc = _run(graph)
@@ -295,4 +365,11 @@ def render_narrated_video(
     if proc.returncode != 0 or not output.is_file():
         logger.warning('narration render failed (%s)', (proc.stderr or '')[-400:])
         raise UserFacingError('解说成片没有合成完成，请稍后重试')
-    return {'path': str(output), 'filtergraph': graph}
+    return {
+        'path': str(output),
+        'filtergraph': graph,
+        'blur_source': 'off' if band is None else band.source,
+        'blur_top': 0.0 if band is None else band.top,
+        'blur_height': 0.0 if band is None else band.height,
+        'blur_message': '' if band is None else band.message,
+    }

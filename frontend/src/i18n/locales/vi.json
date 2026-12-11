@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Hiểu Y",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Làm mờ phụ đề gắn sẵn",
+  "studio.narration.blur_hint": "Che phụ đề đã nằm trong hình. Phần còn lại của khung hình vẫn rõ.",
+  "studio.narration.blur_on": "Bật",
+  "studio.narration.blur_off": "Tắt",
+  "studio.narration.blur_position": "Vị trí",
+  "studio.narration.blur_higher": "Cao hơn",
+  "studio.narration.blur_lower": "Thấp hơn",
+  "studio.narration.blur_height": "Độ cao",
+  "studio.narration.blur_thinner": "Mỏng",
+  "studio.narration.blur_thicker": "Dày",
+  "studio.narration.blur_auto": "Về tự động",
+  "studio.narration.blur_auto_hint": "Mặc định tự tìm. Sau khi kéo thanh trượt, vùng mờ theo vị trí và độ cao bạn chọn.",
   "studio.import.story_cut": "Nháp cốt truyện",
   "studio.import.story_cut_hint": "Dựng cốt truyện và viết thuyết minh. Không tự cắt clip."
 }

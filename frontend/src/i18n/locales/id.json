@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Kaburkan subtitle yang menempel",
+  "studio.narration.blur_hint": "Menutup subtitle yang sudah ada di gambar. Bagian lain tetap tajam.",
+  "studio.narration.blur_on": "Nyala",
+  "studio.narration.blur_off": "Mati",
+  "studio.narration.blur_position": "Posisi",
+  "studio.narration.blur_higher": "Lebih atas",
+  "studio.narration.blur_lower": "Lebih bawah",
+  "studio.narration.blur_height": "Tinggi",
+  "studio.narration.blur_thinner": "Tipis",
+  "studio.narration.blur_thicker": "Tebal",
+  "studio.narration.blur_auto": "Kembali otomatis",
+  "studio.narration.blur_auto_hint": "Otomatis sampai Anda menggeser slider. Setelah itu blur mengikuti posisi dan tinggi yang dipilih.",
   "studio.import.story_cut": "Rough cut cerita",
   "studio.import.story_cut_hint": "Susun cerita dan tulis narasi. Klip tidak dibuat otomatis."
 }

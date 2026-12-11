@@ -196,10 +196,10 @@ signal); every HTTP answer (even a 500) is seen. */
   roughCut: (pid: string, body: { target_duration: number; order: RoughCutOrder; instruction?: string; beat_ids?: string[]; title?: string }): Promise<Draft> =>
     api.post(`/studio/${pid}/rough-cut`, body, { timeout: 180000 }),
   narration: (pid: string): Promise<NarrationPlan> => api.get(`/studio/${pid}/narration`),
-  startNarration: (pid: string, body: { style: NarrationStyle; style_prompt?: string; target_duration: number; order: RoughCutOrder; beat_ids?: string[]; voice: string; speed: number }): Promise<NarrationPlan> =>
+  startNarration: (pid: string, body: { style: NarrationStyle; style_prompt?: string; target_duration: number; order: RoughCutOrder; beat_ids?: string[]; voice: string; speed: number; blur_subtitles?: boolean; blur_custom?: boolean; blur_top?: number | null; blur_height?: number | null }): Promise<NarrationPlan> =>
     api.post(`/studio/${pid}/narration`, body),
-  saveNarration: (pid: string, segments: { id: string; text: string; audio_mode: NarrationAudioMode }[]): Promise<NarrationPlan> =>
-    api.put(`/studio/${pid}/narration`, { segments }),
+  saveNarration: (pid: string, body: { segments: { id: string; text: string; audio_mode: NarrationAudioMode }[]; blur_subtitles?: boolean; blur_custom?: boolean; blur_top?: number | null; blur_height?: number | null }): Promise<NarrationPlan> =>
+    api.put(`/studio/${pid}/narration`, body),
   synthesizeNarration: (pid: string): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/synthesize`),
   renderNarration: (pid: string): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/render`, {}, { timeout: 30000 }),
   narrationAudio: (pid: string, segmentId: string) => `${api.defaults.baseURL}/studio/${encodeURIComponent(pid)}/narration/audio/${encodeURIComponent(segmentId)}`,

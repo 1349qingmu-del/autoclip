@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "เสี่ยวอี",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "เบลอคำบรรยายที่ติดมา",
+  "studio.narration.blur_hint": "บังคำบรรยายที่อยู่ในภาพอยู่แล้ว ส่วนที่เหลือของภาพยังคมชัด",
+  "studio.narration.blur_on": "เปิด",
+  "studio.narration.blur_off": "ปิด",
+  "studio.narration.blur_position": "ตำแหน่ง",
+  "studio.narration.blur_higher": "สูงขึ้น",
+  "studio.narration.blur_lower": "ต่ำลง",
+  "studio.narration.blur_height": "ความสูง",
+  "studio.narration.blur_thinner": "บาง",
+  "studio.narration.blur_thicker": "หนา",
+  "studio.narration.blur_auto": "กลับไปอัตโนมัติ",
+  "studio.narration.blur_auto_hint": "ค่าเริ่มต้นค้นหาให้อัตโนมัติ หลังเลื่อนแถบ จะเบลอตามตำแหน่งและความสูงที่เลือก",
   "studio.import.story_cut": "ตัดหยาบตามเรื่อง",
   "studio.import.story_cut_hint": "จัดเรื่องและเขียนเสียงบรรยาย ไม่ตัดคลิปอัตโนมัติ"
 }

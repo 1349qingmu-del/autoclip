@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Сяої",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Розмити вшиті субтитри",
+  "studio.narration.blur_hint": "Ховає субтитри, уже вшиті в картинку. Решта кадру лишається різкою.",
+  "studio.narration.blur_on": "Увімк",
+  "studio.narration.blur_off": "Вимк",
+  "studio.narration.blur_position": "Положення",
+  "studio.narration.blur_higher": "Вище",
+  "studio.narration.blur_lower": "Нижче",
+  "studio.narration.blur_height": "Висота",
+  "studio.narration.blur_thinner": "Вужче",
+  "studio.narration.blur_thicker": "Ширше",
+  "studio.narration.blur_auto": "Знову автоматично",
+  "studio.narration.blur_auto_hint": "Спершу пошук автоматичний. Після руху повзунка розмиття йде за обраними положенням і висотою.",
   "studio.import.story_cut": "Чорновик сюжету",
   "studio.import.story_cut_hint": "Збирає сюжет і пише закадр. Кліпи самі не створюються."
 }

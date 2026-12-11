@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "شياويي",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "تمويه الترجمة المدمجة",
+  "studio.narration.blur_hint": "يخفي الترجمة المحروقة داخل الصورة. بقية الإطار تبقى واضحة.",
+  "studio.narration.blur_on": "تشغيل",
+  "studio.narration.blur_off": "إيقاف",
+  "studio.narration.blur_position": "الموضع",
+  "studio.narration.blur_higher": "أعلى",
+  "studio.narration.blur_lower": "أسفل",
+  "studio.narration.blur_height": "الارتفاع",
+  "studio.narration.blur_thinner": "رفيع",
+  "studio.narration.blur_thicker": "عريض",
+  "studio.narration.blur_auto": "العودة للتلقائي",
+  "studio.narration.blur_auto_hint": "تلقائي إلى أن تحرك المنزلق. بعد ذلك يتبع التمويه الموضع والارتفاع اللذين تختارههما.",
   "studio.import.story_cut": "مونتاج القصة",
   "studio.import.story_cut_hint": "يرتّب القصة ويكتب الرواية. لا ينشئ مقاطع تلقائياً."
 }

@@ -51,6 +51,10 @@ export default function NarrationCut({
   const [voice, setVoice] = useState<string>(VOICES[0][0])
   const [speed, setSpeed] = useState(1)
   const [edits, setEdits] = useState<NarrationSegment[]>([])
+  const [blurOn, setBlurOn] = useState(true)
+  const [blurCustom, setBlurCustom] = useState(false)
+  const [blurTop, setBlurTop] = useState(0.7)
+  const [blurHeight, setBlurHeight] = useState(0.26)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
 
@@ -73,6 +77,20 @@ export default function NarrationCut({
   useEffect(() => { void reload() }, [projectId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (!plan || BUSY.includes(plan.status)) return
+    setBlurOn(plan.blur_subtitles !== false)
+    setBlurCustom(!!plan.blur_custom)
+    const top = plan.blur_custom && typeof plan.blur_top === 'number'
+      ? plan.blur_top
+      : (plan.blur_applied_top && plan.blur_applied_top > 0 ? plan.blur_applied_top : 0.7)
+    const height = plan.blur_custom && typeof plan.blur_height === 'number'
+      ? plan.blur_height
+      : (plan.blur_applied_height && plan.blur_applied_height > 0 ? plan.blur_applied_height : 0.26)
+    setBlurTop(top)
+    setBlurHeight(height)
+  }, [plan])
+
+  useEffect(() => {
     if (!plan || !BUSY.includes(plan.status)) return undefined
     const timer = window.setInterval(() => { void reload() }, 1200)
     return () => window.clearInterval(timer)
@@ -93,6 +111,10 @@ export default function NarrationCut({
         beat_ids: order === 'custom' ? beatIds : undefined,
         voice,
         speed,
+        blur_subtitles: blurOn,
+        blur_custom: blurCustom,
+        blur_top: blurCustom ? blurTop : null,
+        blur_height: blurCustom ? blurHeight : null,
       })
       setPlan(next)
     } catch (err) {
@@ -103,11 +125,17 @@ export default function NarrationCut({
   }
 
   const save = async (segments = edits) => {
-    const next = await studioApi.saveNarration(projectId, segments.map(segment => ({
-      id: segment.id,
-      text: segment.text,
-      audio_mode: segment.audio_mode,
-    })))
+    const next = await studioApi.saveNarration(projectId, {
+      segments: segments.map(segment => ({
+        id: segment.id,
+        text: segment.text,
+        audio_mode: segment.audio_mode,
+      })),
+      blur_subtitles: blurOn,
+      blur_custom: blurCustom,
+      blur_top: blurCustom ? blurTop : null,
+      blur_height: blurCustom ? blurHeight : null,
+    })
     setPlan(next)
     setEdits(next.segments)
     return next
@@ -236,6 +264,69 @@ export default function NarrationCut({
                 </div>
               </div>
             ))}
+          </div>
+          <div className="studio-narration-blur">
+            <div className="studio-narration-blur-head">
+              <div>
+                <b>{t('studio.narration.blur')}</b>
+                <p className="studio-muted">{t('studio.narration.blur_hint')}</p>
+              </div>
+              <Segmented
+                size="sm"
+                ariaLabel={t('studio.narration.blur')}
+                value={blurOn ? 'on' : 'off'}
+                options={[
+                  { value: 'on', label: t('studio.narration.blur_on') },
+                  { value: 'off', label: t('studio.narration.blur_off') },
+                ]}
+                onChange={value => setBlurOn(value === 'on')}
+              />
+            </div>
+            {blurOn && (
+              <>
+                <label className="studio-narration-slider">
+                  {t('studio.narration.blur_position')}
+                  <input
+                    type="range"
+                    min={0}
+                    max={0.9}
+                    step={0.01}
+                    value={blurTop}
+                    aria-label={t('studio.narration.blur_position')}
+                    onChange={event => { setBlurCustom(true); setBlurTop(Number(event.target.value)) }}
+                  />
+                  <span className="studio-narration-slider-ends">
+                    <span>{t('studio.narration.blur_higher')}</span>
+                    <span>{t('studio.narration.blur_lower')}</span>
+                  </span>
+                </label>
+                <label className="studio-narration-slider">
+                  {t('studio.narration.blur_height')}
+                  <input
+                    type="range"
+                    min={0.08}
+                    max={0.36}
+                    step={0.01}
+                    value={blurHeight}
+                    aria-label={t('studio.narration.blur_height')}
+                    onChange={event => { setBlurCustom(true); setBlurHeight(Number(event.target.value)) }}
+                  />
+                  <span className="studio-narration-slider-ends">
+                    <span>{t('studio.narration.blur_thinner')}</span>
+                    <span>{t('studio.narration.blur_thicker')}</span>
+                  </span>
+                </label>
+                {!blurCustom && <p className="studio-muted">{t('studio.narration.blur_auto_hint')}</p>}
+                {!!plan?.blur_message && <p className="studio-muted">{plan.blur_message}</p>}
+                {blurCustom && (
+                  <Btn variant="text" size="sm" onClick={() => {
+                    setBlurCustom(false)
+                    setBlurTop(plan?.blur_applied_top && plan.blur_applied_top > 0 ? plan.blur_applied_top : 0.7)
+                    setBlurHeight(plan?.blur_applied_height && plan.blur_applied_height > 0 ? plan.blur_applied_height : 0.26)
+                  }}>{t('studio.narration.blur_auto')}</Btn>
+                )}
+              </>
+            )}
           </div>
           <div className="studio-actions">
             <Btn size="sm" disabled={working} onClick={() => void save().catch(err => setError(errorText(err)))}>{t('studio.narration.save')}</Btn>

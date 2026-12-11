@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Сяои",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Размыть вшитые субтитры",
+  "studio.narration.blur_hint": "Скрывает субтитры, уже вшитые в картинку. Остальной кадр остаётся резким.",
+  "studio.narration.blur_on": "Вкл",
+  "studio.narration.blur_off": "Выкл",
+  "studio.narration.blur_position": "Положение",
+  "studio.narration.blur_higher": "Выше",
+  "studio.narration.blur_lower": "Ниже",
+  "studio.narration.blur_height": "Высота",
+  "studio.narration.blur_thinner": "Уже",
+  "studio.narration.blur_thicker": "Шире",
+  "studio.narration.blur_auto": "Снова автоматически",
+  "studio.narration.blur_auto_hint": "Сначала поиск автоматический. После сдвига ползунка размытие идёт по выбранным положению и высоте.",
   "studio.import.story_cut": "Черновик сюжета",
   "studio.import.story_cut_hint": "Соберите сюжет и напишите закадр. Клипы сами не создаются."
 }

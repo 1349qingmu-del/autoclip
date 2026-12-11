@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Flouter les sous-titres incrustés",
+  "studio.narration.blur_hint": "Masque les sous-titres déjà gravés dans l’image. Le reste du cadre reste net.",
+  "studio.narration.blur_on": "Oui",
+  "studio.narration.blur_off": "Non",
+  "studio.narration.blur_position": "Position",
+  "studio.narration.blur_higher": "Haut",
+  "studio.narration.blur_lower": "Bas",
+  "studio.narration.blur_height": "Hauteur",
+  "studio.narration.blur_thinner": "Fine",
+  "studio.narration.blur_thicker": "Large",
+  "studio.narration.blur_auto": "Revenir à l’automatique",
+  "studio.narration.blur_auto_hint": "Automatique tant que vous ne bougez pas un curseur. Ensuite, le flou suit la position et la hauteur choisies.",
   "studio.import.story_cut": "Bout à bout du récit",
   "studio.import.story_cut_hint": "Structure le récit et écrit le commentaire. Aucun extrait automatique."
 }

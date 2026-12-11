@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "晓伊",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "模糊原字幕",
+  "studio.narration.blur_hint": "自动挡住画面里已经烧好的字幕，其它地方保持清晰。",
+  "studio.narration.blur_on": "开",
+  "studio.narration.blur_off": "关",
+  "studio.narration.blur_position": "位置",
+  "studio.narration.blur_higher": "靠上",
+  "studio.narration.blur_lower": "靠下",
+  "studio.narration.blur_height": "高度",
+  "studio.narration.blur_thinner": "窄",
+  "studio.narration.blur_thicker": "宽",
+  "studio.narration.blur_auto": "恢复自动",
+  "studio.narration.blur_auto_hint": "默认自动查找。拖动滑块后，就按你选的位置和高度来模糊。",
   "studio.import.story_cut": "剧情粗剪",
   "studio.import.story_cut_hint": "只整理剧情并写解说，不自动切片。"
 }

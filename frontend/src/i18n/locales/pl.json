@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Rozmyj wbudowane napisy",
+  "studio.narration.blur_hint": "Zakrywa napisy wypalone w obrazie. Reszta kadru zostaje ostra.",
+  "studio.narration.blur_on": "Włącz",
+  "studio.narration.blur_off": "Wyłącz",
+  "studio.narration.blur_position": "Położenie",
+  "studio.narration.blur_higher": "Wyżej",
+  "studio.narration.blur_lower": "Niżej",
+  "studio.narration.blur_height": "Wysokość",
+  "studio.narration.blur_thinner": "Węższy",
+  "studio.narration.blur_thicker": "Szerszy",
+  "studio.narration.blur_auto": "Wróć do automatycznego",
+  "studio.narration.blur_auto_hint": "Domyślnie szuka sam. Po przesunięciu suwaka rozmycie idzie według wybranego miejsca i wysokości.",
   "studio.import.story_cut": "Zgrubny montaż fabuły",
   "studio.import.story_cut_hint": "Układa fabułę i pisze narrację. Nie tworzy klipów."
 }

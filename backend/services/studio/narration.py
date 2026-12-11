@@ -18,6 +18,7 @@ from backend.core.failure_codes import UserFacingError
 from backend.pipeline.editorial_v2.discourse_index import build_discourse_document
 from backend.pipeline.editorial_v2.quote_aligner import align_quote_to_row
 from backend.services.studio.narration_render import DUCK, TimedPiece, align_timeline, render_narrated_video, render_srt
+from backend.services.studio.subtitle_blur import clamp_band
 from backend.services.studio.rough_cut import RoughCutPlan, RoughSegment, draft_from_plan
 from backend.services.studio.languages import wants_simplified_chinese
 from backend.services.studio.story_map import (
@@ -55,6 +56,10 @@ class NarrationRequest(BaseModel):
     beat_ids: list[str] | None = Field(default=None, max_length=30)
     voice: str = DEFAULT_VOICE
     speed: float = Field(default=1.0, ge=0.8, le=1.3)
+    blur_subtitles: bool = True
+    blur_custom: bool = False
+    blur_top: float | None = Field(default=None, ge=0, le=0.95)
+    blur_height: float | None = Field(default=None, ge=0.06, le=0.4)
 
     @model_validator(mode='after')
     def custom_prompt(self):
@@ -74,6 +79,10 @@ class NarrationSegmentUpdate(BaseModel):
 class NarrationUpdate(BaseModel):
     model_config = ConfigDict(extra='forbid')
     segments: list[NarrationSegmentUpdate] = Field(min_length=1, max_length=48)
+    blur_subtitles: bool | None = None
+    blur_custom: bool | None = None
+    blur_top: float | None = Field(default=None, ge=0, le=0.95)
+    blur_height: float | None = Field(default=None, ge=0.06, le=0.4)
 
 
 class NarrationSegment(BaseModel):
@@ -125,7 +134,17 @@ class NarrationPlan(BaseModel):
     error: str = ''
     progress: int = Field(default=0, ge=0, le=100)
     message: str = ''
+    blur_subtitles: bool = True
+    blur_custom: bool = False
+    blur_top: float | None = None
+    blur_height: float | None = None
+    blur_applied_top: float = Field(default=0, ge=0, le=1)
+    blur_applied_height: float = Field(default=0, ge=0, le=1)
+    blur_source: Literal['', 'detected', 'fallback', 'manual', 'off'] = ''
+    blur_message: str = ''
     updated_at: str = ''
+
+_BLUR_KEYS = ('blur_subtitles', 'blur_custom', 'blur_top', 'blur_height')
 
 
 def _guide(style: str, style_prompt: str) -> str:
@@ -930,6 +949,8 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
             _save(project_id, failed, run_id=run_id)
             return
         plan = _with_preview_timeline(plan, _source_duration(project_id) or None)
+        stored = _safe_plan(project_id)
+        plan = plan.model_copy(update={key: getattr(stored, key) for key in _BLUR_KEYS})
         plan.run_id = run_id
         plan.status = 'completed'
         plan.progress = 100
@@ -953,13 +974,14 @@ def start_narration(project_id: str, request: NarrationRequest) -> dict[str, Any
         current = data.get('narration') if isinstance(data.get('narration'), dict) else {}
         if current.get('status') in ('running', 'synthesizing', 'rendering') and current.get('instance') == store.INSTANCE:
             return current
-        data['narration'] = {
-            **NarrationPlan(status='running', run_id=run_id, style=request.style, style_prompt=request.style_prompt,
-                            target_duration=request.target_duration, order=request.order, voice=request.voice,
-                            speed=request.speed, message='正在写一条完整解说').model_dump(),
-            'instance': store.INSTANCE,
-            'updated_at': store.now(),
-        }
+        fresh = NarrationPlan(
+            status='running', run_id=run_id, style=request.style, style_prompt=request.style_prompt,
+            target_duration=request.target_duration, order=request.order, voice=request.voice,
+            speed=request.speed, message='正在写一条完整解说',
+            blur_subtitles=request.blur_subtitles, blur_custom=request.blur_custom,
+            blur_top=request.blur_top, blur_height=request.blur_height,
+        ).model_dump()
+        data['narration'] = {**fresh, 'instance': store.INSTANCE, 'updated_at': store.now()}
         return data['narration']
 
     state = store.change(project_id, mutate)
@@ -974,6 +996,22 @@ def start_narration(project_id: str, request: NarrationRequest) -> dict[str, Any
     return public_narration(state)
 
 
+def _blur_changes(plan: NarrationPlan, body: NarrationUpdate) -> dict[str, Any]:
+    if body.blur_subtitles is None and body.blur_custom is None:
+        return {}
+    changes: dict[str, Any] = {'blur_message': '', 'blur_source': ''}
+    if body.blur_subtitles is not None:
+        changes['blur_subtitles'] = body.blur_subtitles
+    if body.blur_custom is True:
+        top = body.blur_top if body.blur_top is not None else (plan.blur_top if plan.blur_top is not None else 0.70)
+        height = body.blur_height if body.blur_height is not None else (plan.blur_height if plan.blur_height is not None else 0.26)
+        top, height = clamp_band(top, height)
+        changes.update(blur_custom=True, blur_top=top, blur_height=height)
+    elif body.blur_custom is False:
+        changes.update(blur_custom=False, blur_top=None, blur_height=None)
+    return changes
+
+
 def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
     plan = _load_plan(project_id)
     if plan.status in ('running', 'synthesizing', 'rendering'):
@@ -981,6 +1019,19 @@ def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
     by_id = {segment.id: segment for segment in plan.segments}
     if [item.id for item in body.segments] and {item.id for item in body.segments} != set(by_id):
         raise UserFacingError('解说片段不完整')
+    same_words = (
+        [item.id for item in body.segments] == [segment.id for segment in plan.segments]
+        and all(
+            item.text.strip()[:800] == segment.text and item.audio_mode == segment.audio_mode
+            for item, segment in zip(body.segments, plan.segments)
+        )
+    )
+    blur = _blur_changes(plan, body)
+    if same_words:
+        if blur:
+            plan = plan.model_copy(update=blur)
+            _save(project_id, plan)
+        return public_narration(plan.model_dump())
     ordered: list[NarrationSegment] = []
     for index, item in enumerate(body.segments, start=1):
         current = by_id[item.id].model_copy(update={
@@ -1000,6 +1051,7 @@ def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
         'error': '',
         'progress': 100,
         'message': '解说已更新',
+        **blur,
     })
     plan = _with_preview_timeline(plan, _source_duration(project_id) or None)
     _save(project_id, plan)
@@ -1121,7 +1173,16 @@ def run_render_job(project_id: str, run_id: str) -> None:
         pieces, rels = _pieces(plan)
         voice_paths = [(root / rel) if rel else None for rel in rels]
         output = root / 'narration' / 'rough.mp4'
-        render_narrated_video(video, pieces, voice_paths, output)
+        manual = (plan.blur_top, plan.blur_height) if plan.blur_custom and plan.blur_top is not None and plan.blur_height is not None else None
+        rendered = render_narrated_video(
+            video, pieces, voice_paths, output,
+            subtitle_blur=plan.blur_subtitles,
+            subtitle_band=manual,
+        )
+        plan.blur_source = rendered.get('blur_source') or ''
+        plan.blur_applied_top = float(rendered.get('blur_top') or 0)
+        plan.blur_applied_height = float(rendered.get('blur_height') or 0)
+        plan.blur_message = str(rendered.get('blur_message') or '')
         cues = [
             (segment.timeline_start, segment.timeline_end, segment.text)
             for segment in plan.segments
@@ -1136,7 +1197,7 @@ def run_render_job(project_id: str, run_id: str) -> None:
         plan.srt_rel = 'narration/narration.srt'
         plan.draft_id = draft_id
         plan.error = ''
-        plan.message = '解说成片已生成'
+        plan.message = '解说成片已生成' if not plan.blur_message else f'解说成片已生成。{plan.blur_message}'
         _save(project_id, plan, run_id=run_id)
     except Exception as exc:  # noqa: BLE001
         logger.warning('narration render failed (%s)', type(exc).__name__)

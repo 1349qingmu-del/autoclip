@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Desenfocar subtítulos incrustados",
+  "studio.narration.blur_hint": "Oculta los subtítulos que ya van en la imagen. El resto del cuadro sigue nítido.",
+  "studio.narration.blur_on": "Sí",
+  "studio.narration.blur_off": "No",
+  "studio.narration.blur_position": "Posición",
+  "studio.narration.blur_higher": "Arriba",
+  "studio.narration.blur_lower": "Abajo",
+  "studio.narration.blur_height": "Alto",
+  "studio.narration.blur_thinner": "Fina",
+  "studio.narration.blur_thicker": "Gruesa",
+  "studio.narration.blur_auto": "Volver a automático",
+  "studio.narration.blur_auto_hint": "Es automático hasta que muevas un control. Después usa la posición y el alto que elijas.",
   "studio.import.story_cut": "Rough cut de la historia",
   "studio.import.story_cut_hint": "Ordena la historia y escribe la narración. No genera clips."
 }

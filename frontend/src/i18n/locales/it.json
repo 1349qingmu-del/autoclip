@@ -3086,6 +3086,18 @@
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
   "studio.narration.voice.aria": "Aria",
+  "studio.narration.blur": "Sfoca i sottotitoli impressi",
+  "studio.narration.blur_hint": "Nasconde i sottotitoli già presenti nell’immagine. Il resto del fotogramma resta nitido.",
+  "studio.narration.blur_on": "Sì",
+  "studio.narration.blur_off": "No",
+  "studio.narration.blur_position": "Posizione",
+  "studio.narration.blur_higher": "Più in alto",
+  "studio.narration.blur_lower": "Più in basso",
+  "studio.narration.blur_height": "Altezza",
+  "studio.narration.blur_thinner": "Sottile",
+  "studio.narration.blur_thicker": "Spessa",
+  "studio.narration.blur_auto": "Torna all’automatico",
+  "studio.narration.blur_auto_hint": "È automatico finché non sposti un cursore. Poi la sfocatura segue posizione e altezza scelte.",
   "studio.import.story_cut": "Montaggio della storia",
   "studio.import.story_cut_hint": "Ordina la storia e scrive il commento. Non genera clip."
 }
