@@ -343,10 +343,12 @@ def test_narration_api_edits_script_then_renders(api):
 
 def test_story_cut_prepares_subtitles_without_clip_generation(tmp_path, monkeypatch):
     monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import jobs as studio_jobs  # loads the job facade before pipeline
     from backend.services.studio import store
     from backend.services.studio.jobs_parts import pipeline
     from backend.services.studio.models import ImportOptions
 
+    assert studio_jobs.mark_project
     root = store.directory('story1')
     raw = root / 'raw'
     raw.mkdir(parents=True)
@@ -359,26 +361,78 @@ def test_story_cut_prepares_subtitles_without_clip_generation(tmp_path, monkeypa
 
     def transcribe(video, output_path=None, **kwargs):
         calls['transcribe'] += 1
+        mid = store.read('story1')
+        calls['while_preparing'] = (
+            mid['analysis'].get('message'),
+            mid['analysis'].get('story_cut'),
+            (mid.get('generation') or {}).get('story_cut'),
+        )
         Path(output_path).write_text('1\n00:00:00,000 --> 00:00:02,000\n他说出真相。\n', encoding='utf-8')
         return Path(output_path)
 
     monkeypatch.setattr('backend.utils.speech_parts.routing.generate_subtitle_for_video', transcribe)
     monkeypatch.setattr('backend.services.studio.readiness.require_transcription', lambda **kwargs: None)
-    monkeypatch.setattr('backend.services.studio.jobs.mark_project', lambda *args, **kwargs: None)
+    marked = []
+    monkeypatch.setattr('backend.services.studio.jobs.mark_project', lambda *args, **kwargs: marked.append((args, kwargs)))
     monkeypatch.setattr('backend.services.studio.planning.recommend', lambda *args, **kwargs: calls.__setitem__('recommend', calls['recommend'] + 1))
     pipeline._inspect('story1', ImportOptions(story_cut=True, auto_start=False), None, None)
     saved = store.read('story1')
     assert calls['transcribe'] == 1
     assert calls['recommend'] == 0
+    assert calls['while_preparing'] == ('正在生成字幕', True, True)
     assert saved['analysis']['status'] == 'completed'
     assert saved['analysis']['story_cut'] is True
     assert saved['generation']['auto_start'] is False
     assert saved['generation']['story_cut'] is True
     assert (raw / 'input.srt').is_file()
+    assert any(kwargs.get('import_staging') is False for _args, kwargs in marked)
 
     calls['transcribe'] = 0
     pipeline._prepare_story_subtitles('story1')
     assert calls['transcribe'] == 0
+
+    from backend.services.studio.models import import_project_data
+    created = import_project_data('故事', ImportOptions(story_cut=True, auto_start=False))
+    assert created.settings['smart_import']['story_cut'] is True
+    assert created.settings['import_staging'] is False
+
+
+def test_failed_story_cut_records_the_error_and_does_not_invent_a_plan(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import jobs as studio_jobs  # loads the job facade before pipeline
+    from backend.services.studio import store
+    from backend.services.studio.jobs_parts import pipeline
+    from backend.services.studio.models import ImportOptions
+
+    assert studio_jobs.mark_project
+    root = store.directory('story-fail')
+    raw = root / 'raw'
+    raw.mkdir(parents=True)
+    (raw / 'input.mp4').write_bytes(b'video')
+    store.write('story-fail', {
+        'analysis': {'status': 'running', 'phase': 'screening', 'run_id': 'run'},
+        'generation': {'auto_start': False, 'status': 'screening', 'story_cut': True},
+    })
+
+    def transcribe(*_args, **_kwargs):
+        raise RuntimeError('转写没有完成')
+
+    monkeypatch.setattr('backend.utils.speech_parts.routing.generate_subtitle_for_video', transcribe)
+    monkeypatch.setattr('backend.services.studio.readiness.require_transcription', lambda **kwargs: None)
+    marked = []
+    monkeypatch.setattr('backend.services.studio.jobs.mark_project', lambda *args, **kwargs: marked.append(kwargs))
+    monkeypatch.setattr('backend.services.studio.jobs.capture_studio_exception', lambda *args, **kwargs: None)
+    pipeline._inspect('story-fail', ImportOptions(story_cut=True, auto_start=False), None, None)
+    saved = store.read('story-fail')
+    assert saved['analysis']['status'] == 'failed'
+    assert saved['analysis']['status'] != 'awaiting_confirmation'
+    assert saved['analysis']['error']
+    assert not saved.get('plan')
+    assert any(item.get('import_staging') is False for item in marked)
+    # 99dfcd4c wrote this config and never cleared import_staging. Retry must still be a story cut.
+    old_save = {'auto_start': False, 'story_cut': True, 'platforms': ['douyin']}
+    restored = ImportOptions.model_validate(old_save)
+    assert restored.story_cut is True and restored.auto_start is False
 
 
 def test_request_rejects_unknown_fields():

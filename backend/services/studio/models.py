@@ -635,7 +635,7 @@ def import_project_data(name, options, *, url=None, browser=None):
     from backend.schemas.project import ProjectCreate, ProjectType
     return ProjectCreate(name=name, project_type=ProjectType.DEFAULT, source_url=url, settings={
         'creative': {'goal': options.goal}, 'smart_import': options.model_dump(),
-        'import_staging': not options.auto_start, 'creative_browser': browser,
+        'import_staging': not options.auto_start and not options.story_cut, 'creative_browser': browser,
         'platforms': options.platforms, 'brand_outro_enabled': options.branding.outro_enabled,
         **({'output_captions_enabled': False} if getattr(options, 'skip_transcription', False) else {}),
     })

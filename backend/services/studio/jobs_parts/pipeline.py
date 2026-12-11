@@ -64,6 +64,7 @@ def inspect_project(project_id, options, url=None, browser=None, *, producer=Non
             'branding': options.branding.model_dump(),
             'output_captions': load_output_captions().enabled,
             'auto_start': options.auto_start,
+            **({'story_cut': True} if getattr(options, 'story_cut', False) else {}),
             'portrait_style': options.portrait_style,
             **({'portrait_layout': options.portrait_layout} if getattr(options, 'portrait_layout', 'auto') != 'auto' else {}),
             **({'workflow_mode': options.workflow_mode} if getattr(options, 'workflow_mode', 'clip') not in (None, '', 'clip') else {}),
@@ -87,8 +88,10 @@ def inspect_project(project_id, options, url=None, browser=None, *, producer=Non
             phase_identity,
         )
         screening = phase_identity('screening')
+        story_cut = bool(getattr(options, 'story_cut', False))
         preparing_media = bool(url or getattr(options, 'replay_source', None) in ('twitch_archive', 'obs'))
-        state['analysis'] = {**screening, **({SCREENING_KEY: frozen(screening)} if screening else {}), 'status':'running', 'phase':'screening', 'run_id':uuid.uuid4().hex, 'message':'准备素材' if preparing_media else '快速判断适合的制作类型', 'instance':_j.store.INSTANCE, 'created_at':_j.store.now(), **({'fresh': True} if (retry or {}).get('fresh') else {})}
+        opening = '准备素材' if preparing_media else ('正在生成字幕' if story_cut else '快速判断适合的制作类型')
+        state['analysis'] = {**screening, **({SCREENING_KEY: frozen(screening)} if screening else {}), 'status':'running', 'phase':'screening', 'run_id':uuid.uuid4().hex, 'message': opening, 'instance':_j.store.INSTANCE, 'created_at':_j.store.now(), **({'fresh': True} if (retry or {}).get('fresh') else {}), **({'story_cut': True, 'progress_stage': 'SUBTITLE', 'progress_message': opening} if story_cut and not preparing_media else {}), **({'story_cut': True} if story_cut and preparing_media else {})}
         state['generation'].update(_j.store.attempt_identity(state['analysis']), **carry_phase(state['analysis']), **({SCREENING_KEY: frozen(screening)} if screening else {}))
         # #419: automatic output is one generation attempt from this run; a manual retry opens the production
         # attempt now (bound at confirmation) so its retry_of survives the screening step.
@@ -233,9 +236,14 @@ def _prepare_story_subtitles(project_id):
     video = _j.source(project_id)
     srt = video.parent / 'input.srt'
     from backend.utils.text_processor import TextProcessor
+    _j.mark_project(project_id, 'processing', awaiting_confirmation=False, import_staging=False)
     if not TextProcessor.has_usable_srt(srt):
-        _j.store.change(project_id, lambda data: data['analysis'].update(
-            message='正在生成字幕', progress_stage='SUBTITLE', progress_message='正在生成字幕'))
+        def note_subtitle(data):
+            analysis = data.setdefault('analysis', {})
+            analysis.update(message='正在生成字幕', progress_stage='SUBTITLE', progress_message='正在生成字幕', story_cut=True)
+            if isinstance(data.get('generation'), dict):
+                data['generation'].update(story_cut=True, auto_start=False)
+        _j.store.change(project_id, note_subtitle)
         from backend.services.studio import readiness
         readiness.require_transcription(stage='SUBTITLE', srt_available=False, analysis_mode='subtitle')
         from backend.utils.speech_parts.routing import generate_subtitle_for_video
@@ -253,7 +261,7 @@ def _prepare_story_subtitles(project_id):
         if isinstance(data.get('generation'), dict):
             data['generation'].update(status='completed', story_cut=True, auto_start=False)
     _j.store.change(project_id, finish)
-    _j.mark_project(project_id, 'completed', awaiting_confirmation=False)
+    _j.mark_project(project_id, 'completed', awaiting_confirmation=False, import_staging=False)
 
 
 @_tracked('screening')
@@ -262,7 +270,10 @@ def _inspect(project_id, options, url, browser):
     started = _j.monotonic()
     try:
         from backend.services.studio.planning import recommend
-        _j.mark_project(project_id, 'processing', awaiting_confirmation=False)
+        _j.mark_project(
+            project_id, 'processing', awaiting_confirmation=False,
+            **({'import_staging': False} if getattr(options, 'story_cut', False) else {}),
+        )
         if url:
             with llm_usage.timed('download'):
                 _j.download(project_id, url, browser, options)

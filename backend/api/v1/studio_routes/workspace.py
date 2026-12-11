@@ -392,7 +392,7 @@ def retry_command(project_id: str, body: RetryCommand, db: Session = Depends(get
     if url is None:
         recovered = s.call(s.store.recover, project_id)
         confirmed_visual = not prefs.auto_start and (recovered.get("plan") or {}).get("confirmed_analysis") == "visual"
-        if not confirmed_visual and not attempts.by_key(recovered, body.idempotency_key):
+        if not confirmed_visual and not prefs.story_cut and not attempts.by_key(recovered, body.idempotency_key):
             from backend.services.studio import preflight
 
             video = s.jobs.source(project_id)

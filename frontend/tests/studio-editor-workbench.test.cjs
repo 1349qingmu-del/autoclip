@@ -5,6 +5,17 @@ const path = require('node:path')
 
 const read = rel => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8')
 
+test('a story rough cut stays on the project page, including older staged saves', () => {
+  const routing = read('src/features/studio/importRouting.ts')
+  const results = read('src/features/studio/StudioResults.tsx')
+  const detail = read('src/pages/ProjectDetailPage.tsx')
+  assert.match(routing, /smart\.story_cut === true/)
+  assert.match(detail, /needsImportConfirmation\(currentProject\)/)
+  assert.match(results, /smart_import\?\.story_cut/)
+  assert.match(results, /preparing=\{storyCut && workspace\.analysis\?\.status === 'running'\}/)
+  assert.match(results, /phase==='screening'&&!automatic&&!storyCut/)
+})
+
 test('import screen can start a story rough cut without generating clips', () => {
   const source = read('src/features/studio/CreativeImport.tsx')
   assert.match(source, /data-testid="launcher-story-cut-btn"/)

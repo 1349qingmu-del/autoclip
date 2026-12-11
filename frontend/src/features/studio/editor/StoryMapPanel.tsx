@@ -149,7 +149,7 @@ export default function StoryMapPanel({
           <h3>{t('studio.story_map.title')}</h3>
           <p>{t('studio.story_map.lead')}</p>
         </div>
-        <Btn variant="cta" size="sm" loading={running} disabled={running} onClick={() => void analyze()}>
+        <Btn variant="cta" size="sm" loading={running} disabled={running || preparing} onClick={() => void analyze()}>
           {t('studio.story_map.analyze')}
         </Btn>
       </div>
@@ -157,7 +157,7 @@ export default function StoryMapPanel({
       {running && <StatusDot tone="accent" label={t('studio.story_map.running')} />}
       {map?.status === 'failed' && map.error && <div className="ac-empty"><b>{t('studio.story_map.failed')}</b>{map.error}</div>}
       {error && <p className="studio-error" role="alert">{error}</p>}
-      {!loading && !running && !ready && map?.status !== 'failed' && (
+      {!preparing && !loading && !running && !ready && map?.status !== 'failed' && (
         <div className="ac-empty"><b>{t('studio.story_map.empty')}</b></div>
       )}
 
