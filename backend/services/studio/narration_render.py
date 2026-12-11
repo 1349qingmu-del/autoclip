@@ -70,7 +70,15 @@ def align_piece(
     play_end = max(play_start + 0.1, min(end, right if right > play_start + 0.1 else end))
     if play_end > right:
         play_end = max(play_start + 0.1, right)
-    if mode == 'original' or needed <= 0.05:
+    if mode == 'original':
+        # A narration line's source window can be a whole beat. 原声 keeps that
+        # line's own slice, about as long as the words, not the entire beat.
+        span = max(0.4, play_end - play_start)
+        cap = needed if needed > 0.5 else min(8.0, span)
+        play_end = play_start + min(span, max(0.8, cap))
+        duration = frame_quant(play_end - play_start)
+        return round(play_start, 3), round(play_start + duration, 3), 1.0, 0.0, duration
+    if needed <= 0.05:
         duration = frame_quant(play_end - play_start)
         return round(play_start, 3), round(play_start + duration, 3), 1.0, 0.0, duration
 

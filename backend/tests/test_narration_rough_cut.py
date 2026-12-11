@@ -130,8 +130,17 @@ def test_alignment_trims_extends_and_holds_without_overlap():
     assert trimmed[0].pad == 0
     assert trimmed[0].duck == pytest.approx(0)
     assert trimmed[1].duck == pytest.approx(1)
+    assert trimmed[1].output_duration == pytest.approx(8, abs=0.05)
     assert trimmed[1].timeline_start == pytest.approx(trimmed[0].output_duration)
     assert trimmed[0].play_end <= trimmed[1].play_start + 0.05
+    wide = align_timeline([
+        {'start': 0, 'end': 8, 'needed': 6, 'audio_mode': 'narration'},
+        {'start': 10, 'end': 160, 'needed': 5, 'audio_mode': 'original'},
+        {'start': 170, 'end': 178, 'needed': 6, 'audio_mode': 'narration'},
+    ], 200)
+    assert wide[1].duck == pytest.approx(1)
+    assert wide[1].output_duration == pytest.approx(5, abs=0.15)
+    assert sum(piece.output_duration for piece in wide) < 30
 
     extended = align_timeline([
         {'start': 0, 'end': 2, 'needed': 4, 'audio_mode': 'narration'},
@@ -318,14 +327,26 @@ def test_narration_api_edits_script_then_renders(api):
     assert plan['status'] == 'completed'
     assert '钥匙原来一直躺在抽屉里' in plan['script']
     assert plan['segments'][1]['audio_mode'] == 'narration'
+    kept = plan['segments'][1]['text']
     edited = client.put('/studio/p1/narration', json={'segments': [
-        {'id': plan['segments'][1]['id'], 'text': '', 'audio_mode': 'original'},
+        {'id': plan['segments'][1]['id'], 'text': kept, 'audio_mode': 'original'},
         {'id': plan['segments'][0]['id'], 'text': '先听这个结果，真相其实早就在抽屉里。', 'audio_mode': 'narration'},
         {'id': plan['segments'][2]['id'], 'text': '所以多年以后，雨停了他们才见面。', 'audio_mode': 'narration'},
     ]})
     assert edited.status_code == 200, edited.text
     body = edited.json()
     assert body['segments'][0]['audio_mode'] == 'original'
+    assert body['segments'][0]['text'] == kept
+    restored = client.put('/studio/p1/narration', json={'segments': [
+        {'id': body['segments'][0]['id'], 'text': body['segments'][0]['text'], 'audio_mode': 'narration'},
+        {'id': body['segments'][1]['id'], 'text': body['segments'][1]['text'], 'audio_mode': 'narration'},
+        {'id': body['segments'][2]['id'], 'text': body['segments'][2]['text'], 'audio_mode': 'narration'},
+    ]})
+    assert restored.status_code == 200, restored.text
+    back = restored.json()
+    assert back['segments'][0]['audio_mode'] == 'narration'
+    assert back['segments'][0]['text'] == kept
+    assert kept in back['script']
     assert body['segments'][1]['text'].startswith('先听这个结果')
     assert body['script'].startswith('先听这个结果')
     rendered = client.post('/studio/p1/narration/render')
@@ -570,6 +591,56 @@ def test_repeated_and_invented_lines_are_rejected():
     assert not pieces[0].startswith('”')
     early = _parse_ranges('1 1-2\n2 3-4\n3 5-6\n4 7-8', 4, 40)
     assert early is None
+
+
+def test_empty_fallback_is_retried_inside_the_job(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import store
+    from backend.services.studio.narration import NarrationPlan, NarrationSegment, run_narration_job
+    story = StoryMap(
+        logline='她醒来。',
+        beats=[StoryBeat(id='b1', act='act1', role='setup', summary='醒来', key_quote='醒来', start=0, end=4, start_row=0, end_row=0, importance=0.5)],
+        duration_sec=4,
+    ).model_dump()
+    story['status'] = 'completed'
+    request = {'style': 'compact_recap', 'target_duration': 90, 'order': 'chronological', 'voice': 'zh-CN-YunxiNeural', 'speed': 1}
+    calls = {'n': 0}
+
+    def recover(*_args, **_kwargs):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return NarrationPlan(plan_source='fallback', script='', message='解说模型没有写成可用的口播。这不是成品解说，请再生成一次。')
+        return NarrationPlan(
+            plan_source='llm', script='她被人砸晕后醒来。',
+            segments=[NarrationSegment(id='n1', beat_id='r0', audio_mode='narration', text='她被人砸晕后醒来。', start=0, end=4, start_row=0, end_row=0)],
+        )
+
+    monkeypatch.setattr('backend.services.studio.narration.load_entries', lambda _project_id: [{'start': 0, 'end': 2, 'text': '她醒来'}])
+    monkeypatch.setattr('backend.services.studio.narration.build_narration_plan', recover)
+    monkeypatch.setattr('backend.services.studio.narration._source_duration', lambda _project_id: 30)
+    store.directory('retry-ok').mkdir(parents=True)
+    store.write('retry-ok', {'story_map': story})
+    run_narration_job('retry-ok', 'run', request)
+    saved = store.read('retry-ok')['narration']
+    assert calls['n'] == 2
+    assert saved['status'] == 'completed'
+    assert '砸晕' in saved['script']
+
+    calls['n'] = 0
+
+    def always_empty(*_args, **_kwargs):
+        calls['n'] += 1
+        return NarrationPlan(plan_source='fallback', script='', message='解说模型没有写成可用的口播。这不是成品解说，请再生成一次。')
+
+    monkeypatch.setattr('backend.services.studio.narration.build_narration_plan', always_empty)
+    store.directory('retry-fail').mkdir(parents=True)
+    store.write('retry-fail', {'story_map': story})
+    run_narration_job('retry-fail', 'run2', request)
+    failed = store.read('retry-fail')['narration']
+    assert calls['n'] == 2
+    assert failed['status'] == 'failed'
+    assert not failed.get('script')
+    assert not failed.get('segments')
 
 
 def test_request_rejects_unknown_fields():

@@ -789,8 +789,8 @@ def _with_preview_timeline(plan: NarrationPlan, source_duration: float | None) -
     pieces = []
     for segment in plan.segments:
         needed = segment.audio_duration
-        if segment.audio_mode != 'original' and needed <= 0 and segment.text.strip():
-            needed = max(1.2, len(segment.text) / 4.2 / max(plan.speed, 0.5))
+        if needed <= 0 and segment.text.strip():
+            needed = max(1.2, len(re.sub(r'\s+', '', segment.text)) / 4.2 / max(plan.speed, 0.5))
         pieces.append({
             'start': segment.start,
             'end': segment.end,
@@ -907,9 +907,8 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
     from backend.services.studio import store
     try:
         story = _story(project_id)
-        plan = build_narration_plan(
-            story,
-            load_entries(project_id),
+        entries = load_entries(project_id)
+        kwargs = dict(
             style=request['style'],
             style_prompt=request.get('style_prompt') or '',
             target_duration=int(request['target_duration']),
@@ -920,11 +919,22 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
             llm=default_llm,
             language=project_output_language(project_id),
         )
+        plan = build_narration_plan(story, entries, **kwargs)
+        if plan.plan_source == 'fallback' or not (plan.script or '').strip():
+            logger.info('narration plan retry after empty fallback')
+            plan = build_narration_plan(story, entries, **kwargs)
+        if plan.plan_source == 'fallback' or not (plan.script or '').strip():
+            notice = plan.message or '解说模型没有写成可用的口播。请再生成一次。'
+            failed = NarrationPlan(status='failed', run_id=run_id, error=notice[:300], message=notice[:300])
+            failed.updated_at = store.now()
+            _save(project_id, failed, run_id=run_id)
+            return
         plan = _with_preview_timeline(plan, _source_duration(project_id) or None)
         plan.run_id = run_id
         plan.status = 'completed'
         plan.progress = 100
-        plan.message = '解说方案已生成，可以改词，再合成成片'
+        if not plan.message:
+            plan.message = '解说方案已生成，可以改词，再合成成片'
         plan.updated_at = store.now()
         _save(project_id, plan, run_id=run_id)
     except Exception as exc:  # noqa: BLE001
@@ -974,7 +984,7 @@ def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
     ordered: list[NarrationSegment] = []
     for index, item in enumerate(body.segments, start=1):
         current = by_id[item.id].model_copy(update={
-            'text': '' if item.audio_mode == 'original' else item.text.strip()[:800],
+            'text': item.text.strip()[:800],
             'audio_mode': item.audio_mode,
             'audio_rel': '',
             'audio_duration': 0,
