@@ -73,10 +73,9 @@ def test_narration_falls_back_to_a_connected_script():
     assert [segment.beat_id for segment in plan.segments] == ['b1', 'b2', 'b3']
     assert plan.segments[0].audio_mode == 'narration'
     assert '说出真相' in plan.segments[0].text
-    assert '这事，得从头讲' in plan.segments[0].text
-    assert '故事从这里开始' not in plan.script
+    assert '这事，得从头讲' not in plan.script
+    assert '不是成品解说' in plan.message
     assert '雨停了' in plan.segments[-1].text
-    assert '到最后才明白' in plan.segments[-1].text
     assert '揭示' not in plan.script
 
 
@@ -474,8 +473,19 @@ def test_copied_summaries_become_spoken_simplified_commentary():
         duration_sec=26.5,
         highlights=['b4'],
     )
+    commentary = (
+        '我刚不是死了吗。再睁开眼，人已经变成了摇摇，一个在乡下活了十八年的少女，日子平淡得像从没死过。'
+        '你要是只听见这一句，还不知道她为什么非走不可。'
+        '姐姐觉得文科班没什么前途，摇摇却认准了那所学校。家里谁也劝不住，第一场仗就在选校这件事上打起来了，一个想出去，一个想把她留在原地。'
+        '进了教室，有人笑她是乡下来的。摇摇没解释自己是谁，只把答案写成2B，满屋子的笑声一下子停住。这不是自嘲，是她把话原样扔回去。'
+        '密码那关更扎眼。旁人拿它当了不得的秘密，围着猜了又猜，其实那串密码是摇摇自己设计的，她比谁都清楚门后有什么。'
+        '直到末了才对得上：荣家和季家根本没有关系。她走这一趟，图的不是外人所以为的身世，是把这件事亲手了结，也让笑话她的人把话咽回去。'
+        '听完你会记得的不是哪一段镜头，是摇摇怎么把别人的笑话和家里的反对，一件一件接了回去。'
+    )
 
     def llm(prompt: str) -> str:
+        if '请改写成解说' in prompt:
+            return json.dumps({'title': '摇摇', 'script': commentary}, ensure_ascii=False)
         if '口播总字数' not in prompt and '扩写成' not in prompt:
             return json.dumps({'outline': ['揭示身份', '形成对比', '展现优越', '揭示密码', '暗示目的']}, ensure_ascii=False)
         return json.dumps({
@@ -486,21 +496,25 @@ def test_copied_summaries_become_spoken_simplified_commentary():
             ],
         }, ensure_ascii=False)
 
-    plan = build_narration_plan(story, entries, style='compact_recap', llm=llm, target_duration=60, language='zh')
+    from backend.services.studio.narration import spoken_bounds, spoken_len
+    plan = build_narration_plan(story, entries, style='compact_recap', llm=llm, target_duration=90, language='zh')
     script = plan.script
+    low, high = spoken_bounds(90)
     assert plan.plan_source == 'llm'
+    assert plan.message == ''
     assert [segment.beat_id for segment in plan.segments] == ['b1', 'b2', 'b3', 'b4', 'b5']
     assert all(segment.audio_mode == 'narration' for segment in plan.segments)
+    assert spoken_len(script) >= low
+    assert spoken_len(script) <= high
+    assert spoken_len(script) == spoken_len(commentary)
     assert '揭示' not in script and '展现' not in script and '展現' not in script
-    assert '主角' not in script and '对比' not in script and '對比' not in script
+    assert '主角' not in script and '这事，得从头讲' not in script and '没想到' not in script
     assert '為' not in script and '沒' not in script and '設計' not in script and '搖' not in script and '榮' not in script
-    assert '我刚不是死了吗，魂穿到了' in plan.segments[0].text
-    assert '这事，得从头讲' in plan.segments[0].text
-    assert '姐姐' in script and '摇摇' in script
-    assert '2B' in script
-    assert '密码' in script and '设计' in script
+    assert script.startswith('我刚不是死了吗')
+    assert '摇摇' in script and '姐姐' in script and '2B' in script and '自己设计' in script
+    assert '没有关系' in script
+    assert plan.segments[0].text.startswith('我刚不是死了吗')
     assert '没有关系' in plan.segments[-1].text
-    assert '到最后才明白' in plan.segments[-1].text
 
 
 def test_request_rejects_unknown_fields():

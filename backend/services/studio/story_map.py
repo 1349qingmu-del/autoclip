@@ -96,11 +96,49 @@ def load_entries(project_id: str) -> list[dict[str, Any]]:
     return entries if isinstance(entries, list) else []
 
 
+_PLACEHOLDER_SCRIPTS = frozenset({'', '...', '整篇口播', '正文', '标题'})
+
+
+def _iter_json_dicts(text: str):
+    decoder = json.JSONDecoder()
+    index = 0
+    while index < len(text):
+        start = text.find('{', index)
+        if start == -1:
+            return
+        try:
+            obj, end = decoder.raw_decode(text[start:])
+        except json.JSONDecodeError:
+            index = start + 1
+            continue
+        if isinstance(obj, dict):
+            yield obj
+        index = start + max(end, 1)
+
+
+def _useful_payload(obj: dict[str, Any]) -> bool:
+    script = str(obj.get('script') or '').strip()
+    if script and script not in _PLACEHOLDER_SCRIPTS and len(script) > 8:
+        return True
+    segments = obj.get('segments')
+    if isinstance(segments, list) and any(isinstance(item, dict) and str(item.get('text') or '').strip() for item in segments):
+        return True
+    if obj.get('outline') or obj.get('beats') or obj.get('logline'):
+        return True
+    return False
+
+
 def _parse_json(raw: str) -> dict[str, Any]:
-    text = str(raw or '').strip()
+    text = re.sub(r'<think>[\s\S]*?</think>', '', str(raw or ''), flags=re.IGNORECASE).strip()
     fenced = re.search(r'```(?:json)?\s*([\s\S]*?)```', text)
     if fenced:
         text = fenced.group(1).strip()
+    found = list(_iter_json_dicts(text))
+    for obj in reversed(found):
+        if _useful_payload(obj):
+            return obj
+    if found:
+        return found[-1]
     obj_at = text.find('{')
     arr_at = text.find('[')
     if obj_at == -1 or (arr_at != -1 and arr_at < obj_at):
@@ -114,16 +152,7 @@ def _parse_json(raw: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             return {}
         return {'beats': data} if isinstance(data, list) else {}
-    end = text.rfind('}')
-    if end <= obj_at:
-        return {}
-    try:
-        data = json.loads(text[obj_at:end + 1])
-    except json.JSONDecodeError:
-        return {}
-    if isinstance(data, list):
-        return {'beats': data}
-    return data if isinstance(data, dict) else {}
+    return {}
 
 
 def _importance(value: Any) -> float:
