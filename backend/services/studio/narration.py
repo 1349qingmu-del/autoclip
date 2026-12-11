@@ -25,7 +25,6 @@ from backend.services.studio.story_map import (
     StoryMap,
     _parse_json,
     default_llm,
-    first_spoken_event,
     load_entries,
     looks_like_plot_label,
     project_output_language,
@@ -209,70 +208,57 @@ def _row_text(doc, start_row: int, end_row: int, limit: int) -> str:
     return re.sub(r'\s+', ' ', text).strip()[:limit]
 
 
-def _story_context(story: StoryMap, beats: list[StoryBeat], doc, *, excerpt: int) -> str:
-    names = [person.name for person in story.characters if person.name and person.name not in ('主角', '角色')]
-    characters = '、'.join(names) or '字幕里的人'
-    blocks = [
-        f'人物：{characters}',
-        '下面每段是要配解说的画面。只根据字幕讲发生的事，不要复述别人写的内容提要。',
-    ]
-    for index, beat in enumerate(beats):
-        spoken = _row_text(doc, beat.start_row, beat.end_row, excerpt)
-        gap = ''
-        if index + 1 < len(beats):
-            gap = _row_text(doc, beat.end_row + 1, beats[index + 1].start_row - 1, max(80, excerpt // 2))
-        blocks.append(
-            f"{beat.id} | {beat.role} | 字幕：{spoken or beat.key_quote}"
-            + (f" | 随后：{gap}" if gap else '')
-        )
-    return '\n'.join(blocks)
+def _subtitle_block(rows) -> str:
+    """Every subtitle, in order, including the opening the story map may have skipped."""
+    lines = []
+    for index, row in enumerate(rows, start=1):
+        lines.append(f'{index} | {float(row.start):.1f}-{float(row.end):.1f} | {row.text}')
+    return '\n'.join(lines)
 
 
-def _script_prompt(context: str, outline: list[str], style: str, style_prompt: str, order: str, low: int, high: int, *, simplified: bool) -> str:
-    outline_text = '\n'.join(f'{index + 1}. {line}' for index, line in enumerate(outline))
-    script = '全部用简体中文，不要出现繁体字。\n' if simplified else ''
+def _write_prompt(block: str, style: str, style_prompt: str, low: int, high: int, *, simplified: bool) -> str:
+    script = '全文使用简体中文，不要出现繁体字。\n' if simplified else ''
     return (
-        '只输出一个 JSON 对象，第一个字符是 {。不要解释，不要写首先。\n'
-        '你在给短视频观众讲这部剧。写成一篇连贯的影视解说，一个人从头讲到尾。\n'
-        '不要写成每一段画面的内容提要，不要给片段下评论。\n'
+        '你是短视频影视解说博主。根据下面按时间排列的全部字幕，写一篇连贯的剧情解说口播。\n'
         f'风格：{_guide(style, style_prompt)}\n'
+        '开头用一句钩子。从第一行字幕讲起，不要跳过开头。交代主人公是谁、发生了什么，再按故事顺序讲清起因、冲突、转折和结果。\n'
+        '用第三人称把对白改写成叙述。不要照抄字幕原句，不要把对白按顺序粘成一篇。\n'
+        '句子之间要有因果和承接。人名必须和字幕里的一致，不要新造名字，不要编造字幕里没有的情节。\n'
         f'{script}'
-        f'口播总字数必须在 {low} 到 {high} 个字之间（不计空白）。写短了就不合格。\n'
-        '按这个长度直接写完，不要在回复里数字数。\n'
-        '第一句是钩子。接着交代人物是谁，再按顺序讲冲突、转折和结果。最后收住，或留一个钩子。\n'
-        '用人物名字讲具体的事。转折换成你自己的说法，同一句连接词不要反复用。\n'
-        '不要说「主角」或「角色」。不要写：揭示、展现、推动、暗示、埋下伏笔、引发冲突、形成对比。\n'
-        '不要大段照抄字幕，也不要编造素材里没有的事。不要输出时间戳。\n'
-        '只返回 JSON：{"title":"...","script":"整篇口播"}\n\n'
-        f'顺序提纲（只用来定先后，不要照抄）：\n{outline_text}\n\n事实：\n{context}\n\n顺序：{order}'
+        f'大约 {low} 到 {high} 个字。\n'
+        '直接输出正文。不要 JSON，不要标题，不要解释。\n\n'
+        f'字幕：\n{block}'
     )
 
 
 def _expand_prompt(previous: str, low: int, high: int, *, simplified: bool) -> str:
     script = '用简体中文。' if simplified else ''
     return (
-        '只输出一个 JSON 对象，第一个字符是 {。不要解释。\n'
-        f'上一条解说只有 {spoken_len(previous)} 个字，短于要求。请扩写成 {low} 到 {high} 个字，'
-        '仍然是讲给观众的一整篇解说，把人物、冲突和结果讲全。不要改成内容提要，不要写揭示或展现。'
-        f'{script}保持 JSON，不要编造新情节。\n\n'
+        f'这篇解说只有 {spoken_len(previous)} 个字。请扩写成 {low} 到 {high} 个字，从故事开头把原因和结果补上。\n'
+        f'仍然是第三人称解说，不要照抄字幕，不要编造。{script}只输出正文。\n\n'
         + previous
     )
 
 
-def _rewrite_prompt(previous: str, problems: list[str], context: str, low: int, high: int, *, simplified: bool) -> str:
-    script = '用简体中文，不要繁体。\n' if simplified else ''
-    found = '\n'.join(f'- {item}' for item in problems) or '- 不像在讲故事'
+def _rewrite_prompt(previous: str, problems: list[str], block: str, low: int, high: int, *, simplified: bool) -> str:
+    script = '全文简体中文。\n' if simplified else ''
+    found = '\n'.join(f'- {item}' for item in problems) or '- 不像解说'
     return (
-        '只输出一个 JSON 对象，第一个字符是 {。不要解释，不要写首先。\n'
-        '上一稿不是影视解说。请改写成解说：一篇讲给观众听的连贯口播，不要逐段介绍画面，也不要用固定套话把字幕串起来。\n'
+        '上一稿不能当解说。请改写成解说：第三人称叙述，从故事第一行讲起，把对白改写成讲述，不要照抄字幕。\n'
         f'问题：\n{found}\n'
         f'{script}'
-        f'口播总字数必须在 {low} 到 {high} 个字之间（不计空白）。\n'
-        '按这个长度直接写完，不要在回复里数字数。\n'
-        '开头是钩子，先让人知道人物是谁，再讲动机、冲突、转折和结果。连接词不要重复。\n'
-        '不要写揭示、展现、暗示、埋下伏笔，不要说主角或角色。不要大段照抄字幕或上一稿。不要编造。\n'
-        '只返回 JSON：{"title":"...","script":"整篇口播"}\n\n'
-        f'事实：\n{context}\n\n上一稿：\n{previous}'
+        f'压到 {low} 到 {high} 个字。人名只使用字幕里出现过的。不要编造字幕里没有的情节。只输出正文。\n\n'
+        f'字幕：\n{block}\n\n上一稿：\n{previous}'
+    )
+
+
+def _fact_prompt(script: str, block: str, low: int, high: int, *, simplified: bool) -> str:
+    script_rule = '改完仍用简体中文。' if simplified else ''
+    return (
+        '对照字幕核对下面的解说。删掉字幕里没有的情节，人名改成字幕里的写法，不要新造名字。\n'
+        '仍然是第三人称解说，不要改回对白拼接。'
+        f'{script_rule}大约 {low} 到 {high} 个字。只输出改正后的正文。\n\n'
+        f'解说：\n{script}\n\n字幕：\n{block}'
     )
 
 
@@ -325,29 +311,44 @@ def _fatal_problems(problems: list[str]) -> list[str]:
     return [item for item in problems if not item.startswith('只有') and not item.startswith('连接词')]
 
 
-def _commentary_problems(text: str, beats: list[StoryBeat], footages: list[str]) -> list[str]:
-    """Why this draft is not narration. Length is a retry reason, not a reason to throw the draft away."""
+def _cjk_grams(text: str) -> set[str]:
+    compact = re.sub(r'[^\u4e00-\u9fff0-9A-Za-z]', '', text or '')
+    if len(compact) < 2:
+        return set()
+    return {compact[index:index + 2] for index in range(len(compact) - 1)}
+
+
+def subtitle_overlap(narration: str, source: str) -> float:
+    """Share of the narration's character pairs that already sit in the subtitles.
+
+    A pasted dialogue scores near 1. A retelling keeps names and a few facts, not most pairs.
+    """
+    narration_grams = _cjk_grams(narration)
+    if not narration_grams:
+        return 0.0
+    return len(narration_grams & _cjk_grams(source)) / len(narration_grams)
+
+
+def _is_meta(text: str) -> bool:
+    head = (text or '').strip()[:80]
+    return (not head) or head.startswith('首先') or '用户要求' in head or head.startswith('{') or '不要解释' in head
+
+
+def _commentary_problems(text: str, source: str, low: int, high: int) -> list[str]:
     problems: list[str] = []
-    if spoken_len(text) < 12:
-        problems.append('几乎没有口播')
+    length = spoken_len(text)
+    if _is_meta(text) or length < 12:
+        problems.append('没有写成解说')
+        return problems
+    if length < low:
+        problems.append(f'只有 {length} 个字，需要 {low} 到 {high} 个字')
+    if length > high:
+        problems.append(f'有 {length} 个字，超过 {high}，需要压短')
+    overlap = subtitle_overlap(text, source)
+    if overlap >= 0.62:
+        problems.append(f'大半是字幕对白拼接（重合 {overlap:.0%}）')
     if looks_like_plot_label(text):
         problems.append('在给片段下评论，而不是讲故事')
-    if '主角' in text or '角色' in text:
-        problems.append('用了主角或角色，没有用人物名字')
-    if any(_note_recall(text, beat.summary) >= 0.72 for beat in beats):
-        problems.append('在复述内容提要')
-    compact = re.sub(r'\s+', '', text or '')
-    quoted = 0
-    for footage in footages:
-        for clause in _spoken_clauses(footage, 40):
-            if len(clause) >= 8 and clause in compact:
-                quoted += len(clause)
-    if compact and quoted / max(len(compact), 1) >= 0.65:
-        problems.append('大半是字幕原句，不是解说')
-    for word in ('没想到', '这时候', '紧接着', '这事，得从头讲', '到最后才明白'):
-        if text.count(word) >= 2:
-            problems.append(f'连接词重复：{word}')
-            break
     return problems
 
 
@@ -450,6 +451,87 @@ def _segments_from_rows(beats: list[StoryBeat], rows: list[dict], doc, *, simpli
     return segments
 
 
+def _extract_prose(raw: str) -> str:
+    text = re.sub(r'<think>[\s\S]*?</think>', '', str(raw or ''), flags=re.IGNORECASE).strip()
+    fenced = re.search(r'```(?:json|text)?\s*([\s\S]*?)```', text)
+    if fenced:
+        text = fenced.group(1).strip()
+    parsed = _parse_json(text)
+    script = str(parsed.get('script') or '').strip()
+    if script and script not in {'...', '整篇口播', '正文'}:
+        text = script
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped in {'{', '}'} or stripped.startswith('```'):
+            continue
+        if stripped.startswith('首先') or '用户要求' in stripped:
+            continue
+        lines.append(stripped)
+    return '\n'.join(lines).strip()
+
+
+def _best_row(sentence: str, rows, cursor: int) -> int:
+    grams = _cjk_grams(sentence)
+    best_index, best_score = cursor, 0.0
+    for index in range(max(0, cursor), len(rows)):
+        row_grams = _cjk_grams(getattr(rows[index], 'text', '') or '')
+        score = (len(grams & row_grams) / len(grams)) if grams and row_grams else 0.0
+        if score > best_score + 0.02:
+            best_score = score
+            best_index = index
+    if best_score < 0.12:
+        return cursor
+    return best_index
+
+
+def _align_segments(script: str, rows) -> list[NarrationSegment]:
+    """Put each sentence on the subtitle lines it actually talks about, long enough to say it."""
+    sentences = _sentences(script)
+    if not sentences or not rows:
+        return []
+    if len(sentences) > 40:
+        sentences = sentences[:39] + [''.join(sentences[39:])]
+    matches: list[int] = []
+    cursor = 0
+    for sentence in sentences:
+        found = _best_row(sentence, rows, cursor)
+        matches.append(found)
+        cursor = found
+    for index in range(1, len(matches)):
+        if matches[index] < matches[index - 1]:
+            matches[index] = matches[index - 1]
+    source_end = float(rows[-1].end)
+    segments: list[NarrationSegment] = []
+    for index, sentence in enumerate(sentences):
+        row_index = matches[index]
+        start = float(rows[row_index].start)
+        need = max(1.6, spoken_len(sentence) / 4.0)
+        next_start = source_end
+        if index + 1 < len(matches) and matches[index + 1] > row_index:
+            next_start = float(rows[matches[index + 1]].start)
+        end = max(float(rows[row_index].end), start + 0.4)
+        room = next_start if next_start > start + 0.4 else source_end
+        end = min(max(end, start + need), room)
+        if end < start + 0.4:
+            end = min(source_end, start + 0.4)
+        quote = str(getattr(rows[row_index], 'text', '') or '')[:120]
+        segments.append(NarrationSegment(
+            id=f'n{index + 1}',
+            beat_id=f'r{row_index}',
+            audio_mode='narration',
+            text=sentence[:800],
+            quote=quote,
+            start=round(start, 3),
+            end=round(max(end, start + 0.4), 3),
+            start_row=row_index,
+            end_row=row_index,
+            play_start=round(start, 3),
+            play_end=round(max(end, start + 0.4), 3),
+        ))
+    return segments
+
+
 def build_narration_plan(
     story: StoryMap,
     entries: list[dict[str, Any]] | None,
@@ -466,88 +548,83 @@ def build_narration_plan(
 ) -> NarrationPlan:
     if story.status != 'completed' or not story.beats:
         raise UserFacingError('请先整理剧情地图，再生成解说粗剪')
-    chosen = beats_for_narration(story, order, beat_ids)
-    if not chosen:
-        raise UserFacingError('没有足够的情节拍点来生成解说')
+    beats_for_narration(story, order, beat_ids)
     sample = ' '.join(str(entry.get('text') or '') for entry in (entries or [])[:80])
-    sample = f'{sample} {story.logline} ' + ' '.join(beat.summary for beat in chosen[:8])
-    simplified = wants_simplified_chinese(language, sample)
+    simplified = wants_simplified_chinese(language, f'{sample} {story.logline}')
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
     if simplified and entries:
-        from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
         entries = [{**entry, 'text': to_simplified_zh(str(entry.get('text') or ''))} for entry in entries]
     doc = build_discourse_document(entries or [])
     if not doc.rows:
-        doc = None
+        raise UserFacingError('没有可用字幕，无法生成解说')
     low, high = spoken_bounds(target_duration, speed)
-    excerpt = 420 if len(chosen) <= 12 else 180
-    context = _story_context(story, chosen, doc, excerpt=excerpt)
+    block = _subtitle_block(doc.rows)
+    source_text = '\n'.join(row.text for row in doc.rows)
     caller = llm or default_llm
-    parsed: dict[str, Any] = {}
     plan_source: Literal['llm', 'fallback'] = 'llm'
     notice = ''
-    footages = [_row_text(doc, beat.start_row, beat.end_row, 420) or beat.key_quote for beat in chosen]
 
-    def assess(rows: list[dict]) -> list[str]:
-        text = _join_rows(rows)
-        problems = _commentary_problems(text, chosen, footages) if rows else ['没有写成解说']
-        if spoken_len(text) < low:
-            problems = [f'只有 {spoken_len(text)} 个字，需要 {low} 到 {high} 个字', *problems]
-        return problems
+    def clean(raw: str) -> str:
+        text = _extract_prose(raw)
+        return to_simplified_zh(text) if simplified else text
 
+    def unacceptable(text: str) -> bool:
+        problems = _commentary_problems(text, source_text, low, high)
+        return (not text) or any(item == '没有写成解说' or item.startswith('大半是字幕') for item in problems)
+
+    script = ''
     try:
-        outline = []
-        for beat, footage in zip(chosen, footages):
-            event = first_spoken_event(footage, 40) or first_spoken_event(beat.key_quote, 40)
-            if event and not looks_like_plot_label(event):
-                outline.append(event)
-        outline = outline[:16] or [beat.summary for beat in chosen[:16]]
-        parsed = _parse_json(caller(_script_prompt(context, outline, style, style_prompt, order, low, high, simplified=simplified)))
-        rows = _rows_from_model(parsed, chosen)
-        if rows and spoken_len(_join_rows(rows)) < low:
-            logger.info('narration plan path=llm-retry chars_below=%s target=%s-%s', spoken_len(_join_rows(rows)), low, high)
-            expanded = _parse_json(caller(_expand_prompt(_join_rows(rows) + '\n\n' + context[:6000], low, high, simplified=simplified)))
-            longer = _rows_from_model(expanded, chosen)
-            if longer and spoken_len(_join_rows(longer)) >= spoken_len(_join_rows(rows)):
-                parsed = expanded
-                rows = longer
-        problems = assess(rows)
+        script = clean(caller(_write_prompt(block, style, style_prompt, low, high, simplified=simplified)))
         rewrites = 0
-        while rows and problems and rewrites < 2:
+        while unacceptable(script) or (script and (spoken_len(script) < low or spoken_len(script) > high)):
+            if rewrites >= 2:
+                break
             rewrites += 1
+            problems = _commentary_problems(script, source_text, low, high)
             logger.info('narration plan path=llm-rewrite n=%s problems=%s', rewrites, '；'.join(problems))
-            again = _parse_json(caller(_rewrite_prompt(_join_rows(rows), problems, context, low, high, simplified=simplified)))
-            new_rows = _rows_from_model(again, chosen)
-            new_problems = assess(new_rows)
-            fewer_fatal = len(_fatal_problems(new_problems)) < len(_fatal_problems(problems))
-            still_commentary = bool(new_rows) and not _fatal_problems(new_problems) and spoken_len(_join_rows(new_rows)) >= spoken_len(_join_rows(rows))
-            if fewer_fatal or still_commentary:
-                parsed, rows, problems = again, new_rows, new_problems
-                if not _fatal_problems(problems) and spoken_len(_join_rows(rows)) >= low:
-                    break
+            if any(item.startswith('只有') for item in problems):
+                nxt = clean(caller(_expand_prompt(script, low, high, simplified=simplified)))
+            else:
+                nxt = clean(caller(_rewrite_prompt(script, problems, block, low, high, simplified=simplified)))
+            if nxt and not _is_meta(nxt):
+                script = nxt
             else:
                 break
-        if not rows or _fatal_problems(assess(rows)):
-            raise ValueError('unusable narration json')
-        logger.info(
-            'narration plan path=%s beats=%s chars=%s',
-            'llm-rewrite' if rewrites else 'llm', len(chosen), spoken_len(_join_rows(rows)),
-        )
+        if unacceptable(script):
+            raise ValueError('unusable narration')
+        checked = clean(caller(_fact_prompt(script, block, low, high, simplified=simplified)))
+        if checked and not _is_meta(checked) and not unacceptable(checked):
+            if low <= spoken_len(checked) <= high or subtitle_overlap(checked, source_text) <= subtitle_overlap(script, source_text):
+                script = checked
+        if spoken_len(script) > high:
+            logger.info('narration plan path=llm-compress chars=%s high=%s', spoken_len(script), high)
+            shorter = clean(caller(_rewrite_prompt(script, [f'有 {spoken_len(script)} 个字，超过 {high}，需要压短'], block, low, high, simplified=simplified)))
+            if shorter and not unacceptable(shorter) and spoken_len(shorter) <= spoken_len(script):
+                script = shorter
+        if unacceptable(script) or spoken_len(script) > int(high * 1.15):
+            raise ValueError('narration still not commentary')
+        logger.info('narration plan path=%s chars=%s', 'llm-rewrite' if rewrites else 'llm', spoken_len(script))
+        segments = _align_segments(script, doc.rows)
+        if not segments:
+            raise ValueError('narration could not be aligned')
     except Exception as exc:  # noqa: BLE001 - a failed model must not look like a finished recap
-        logger.warning('narration plan path=fallback reason=%s beats=%s', type(exc).__name__, len(chosen))
+        logger.warning('narration plan path=fallback reason=%s', type(exc).__name__)
         plan_source = 'fallback'
-        notice = '解说模型没有返回可用文案。下面是按字幕顺序留的底稿，不是成品解说，请重试或改词后再合成。'
-        parsed = {'title': story.logline or '解说粗剪', 'segments': [
-            {'beat_id': beat.id, 'text': _draft_event(beat, footage, last=index == len(chosen) - 1), 'quote': beat.key_quote}
-            for index, (beat, footage) in enumerate(zip(chosen, footages))
-        ]}
-    segments = _segments_from_rows(chosen, parsed.get('segments') or _rows_from_model(parsed, chosen), doc, simplified=simplified)
-    title = str((parsed or {}).get('title') or story.logline or '解说粗剪').strip()[:200] or '解说粗剪'
+        notice = '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。'
+        script = ''
+        segments = [NarrationSegment(
+            id='n1', beat_id='r0', audio_mode='narration', text='', quote='',
+            start=0, end=max(1.0, float(doc.rows[0].end)), start_row=0, end_row=0,
+            play_start=0, play_end=max(1.0, float(doc.rows[0].end)),
+        )]
+    title = (story.logline or '解说粗剪').strip()[:200] or '解说粗剪'
     if simplified:
-        from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
         title = to_simplified_zh(title)
-    script = _spoken_script(segments)
+        script = to_simplified_zh(script)
     if plan_source == 'llm' and spoken_len(script) < low:
         notice = f'解说只有 {spoken_len(script)} 个字，按目标时长还偏短，可以再生成一次。'
+    elif plan_source == 'llm' and spoken_len(script) > high:
+        notice = f'解说有 {spoken_len(script)} 个字，比目标时长长，可以再生成一次。'
     plan = NarrationPlan(
         status='completed',
         style=style,  # type: ignore[arg-type]
@@ -562,7 +639,7 @@ def build_narration_plan(
         message=notice,
         segments=segments,
     )
-    return _with_preview_timeline(plan, None)
+    return _with_preview_timeline(plan, float(doc.rows[-1].end))
 
 
 def _with_preview_timeline(plan: NarrationPlan, source_duration: float | None) -> NarrationPlan:
