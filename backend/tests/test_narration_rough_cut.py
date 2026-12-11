@@ -89,11 +89,12 @@ def test_short_and_overlong_drafts_are_rewritten_to_the_target_length():
     low, high = spoken_bounds(90)
     long_line = '他把误会怎么来的、中间怎么越扯越远、最后为什么又能坐到一起，按顺序讲给观众听，没有跳过开头。'
     commentary = (long_line * 8)[:380]
-    calls = {'expand': 0, 'compress': 0}
+    calls = {'expand': 0, 'compress': 0, 'expand_prompt': ''}
 
     def llm(prompt: str) -> str:
         if '扩写成' in prompt or '改写成解说' in prompt:
             calls['expand'] += 1
+            calls['expand_prompt'] = prompt
             return commentary
         if '压到' in prompt or '超过' in prompt:
             calls['compress'] += 1
@@ -105,6 +106,7 @@ def test_short_and_overlong_drafts_are_rewritten_to_the_target_length():
     plan = build_narration_plan(story, entries, style='compact_recap', llm=llm, target_duration=90)
     assert plan.plan_source == 'llm'
     assert calls['expand'] >= 1
+    assert '字幕：' in calls['expand_prompt'] and '误会' in calls['expand_prompt']
     assert spoken_len(plan.script) >= low
     assert spoken_len(plan.script) <= high
     assert plan.segments[0].start < 20
@@ -477,6 +479,71 @@ def test_dialogue_stitch_is_rewritten_and_the_opening_stays_on_its_footage():
     password = next(segment for segment in plan.segments if '密码' in segment.text or '自己做的' in segment.text)
     assert password.start >= 40
     assert password.end - password.start >= min(8.0, spoken_len(password.text) / 4.0)
+
+
+def test_vague_synopsis_is_rewritten_and_picture_moves_forward():
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    from backend.services.studio.narration import _align_segments
+    assert to_simplified_zh('荣譽') == '荣誉'
+    lines = [
+        (0.0, 4.0, '她被人砸晕在地上'),
+        (4.0, 8.0, '我刚不是死了吗'),
+        (8.0, 14.0, '魂穿到乡下过了十八年'),
+        (14.0, 18.0, '母亲已经去世了'),
+        (40.0, 48.0, '摇摇非要去那所学校'),
+        (48.0, 56.0, '姐姐死活不答应'),
+        (80.0, 90.0, '她把答案写成了2B'),
+        (110.0, 120.0, '这组密码本就是我设计出来的'),
+        (120.0, 130.0, '荣家和季家根本没有关系'),
+    ]
+    entries = [{'start': start, 'end': end, 'text': text} for start, end, text in lines]
+    beats = [StoryBeat(id='b1', act='act2', role='climax', summary='后期', key_quote='密码', start=110, end=120, start_row=7, end_row=7, importance=0.9)]
+    story = StoryMap(logline='后期', beats=beats, duration_sec=130, highlights=['b1'])
+    vague = (
+        '荣誉是一名从乡下回来的大小姐，因母亲病逝而被迫来到城市生活。'
+        '她的表现引起了季家的注意。随着选校的临近，荣誉的未来似乎开始出现转机，'
+        '她也逐渐意识到，自己或许真的能够改变命运。'
+    )
+    concrete = (
+        '她被人砸晕，醒来的第一句是自己刚死过。魂穿进一个在乡下过了十八年的女孩，母亲已经不在了。'
+        '女孩叫摇摇，她非要去那所学校，姐姐却死活不答应。考试时她把答案写成2B。'
+        '后来那组密码被打开，原话就是她自己设计的，荣家和季家也并没有关系。'
+    )
+    seen = {'rewrite': ''}
+
+    def llm(prompt: str) -> str:
+        if '扩写成' in prompt:
+            seen['rewrite'] = prompt
+            return concrete
+        if '改写成解说' in prompt:
+            seen['rewrite'] = prompt
+            return concrete
+        if '对照字幕' in prompt:
+            return concrete
+        if '标出它讲的是哪几行' in prompt:
+            return '1 1-4\n2 5-6\n3 7-9'
+        return vague
+
+    plan = build_narration_plan(story, entries, style='compact_recap', llm=llm, target_duration=20, language='zh')
+    assert '字幕：' in seen['rewrite'] and '砸晕' in seen['rewrite']
+    assert plan.plan_source == 'llm'
+    assert '砸晕' in plan.script and '魂穿' in plan.script and '设计' in plan.script
+    assert '似乎' not in plan.script and '逐渐意识到' not in plan.script and '改变命运' not in plan.script
+    assert '譽' not in plan.script
+    assert plan.segments[0].start < 1
+    assert plan.segments[-1].start > plan.segments[0].start
+    assert len({segment.beat_id for segment in plan.segments}) > 1
+    for segment in plan.segments:
+        assert segment.end - segment.start >= 1.5
+
+    class Row:
+        def __init__(self, start, end, text):
+            self.start, self.end, self.text = start, end, text
+
+    vague_rows = [Row(index * 30, index * 30 + 8, f'无关字幕{index}') for index in range(12)]
+    spread = _align_segments('开头发生了一件事。中间又起了冲突。最后才说出结果。', vague_rows)
+    assert spread[0].start < spread[-1].start
+    assert len({segment.beat_id for segment in spread}) == 3
 
 
 def test_request_rejects_unknown_fields():

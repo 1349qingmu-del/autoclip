@@ -216,14 +216,22 @@ def _subtitle_block(rows) -> str:
     return '\n'.join(lines)
 
 
+_EXAMPLE = '婚礼进行到一半，新娘把戒指当众扔了回去。原来那笔债是她弟弟替他还的，她不是来结婚的。'
+
+_EMPTY_TALK = ('似乎', '逐渐意识到', '或许', '改变命运', '出现转机', '十分欣赏', '故意装傻')
+
+
 def _write_prompt(block: str, style: str, style_prompt: str, low: int, high: int, *, simplified: bool) -> str:
     script = '全文使用简体中文，不要出现繁体字。\n' if simplified else ''
     return (
         '你是短视频影视解说博主。根据下面按时间排列的全部字幕，写一篇连贯的剧情解说口播。\n'
         f'风格：{_guide(style, style_prompt)}\n'
-        '开头用一句钩子。从第一行字幕讲起，不要跳过开头。交代主人公是谁、发生了什么，再按故事顺序讲清起因、冲突、转折和结果。\n'
-        '用第三人称把对白改写成叙述。不要照抄字幕原句，不要把对白按顺序粘成一篇。\n'
-        '句子之间要有因果和承接。人名必须和字幕里的一致，不要新造名字，不要编造字幕里没有的情节。\n'
+        '模仿这个讲法，不要模仿它的情节：\n'
+        f'{_EXAMPLE}\n'
+        '开头用一句钩子，从第一行字幕讲起，不要跳过开头的具体事件。再用第三人称讲清后面的冲突、转折和结果。\n'
+        '把对白改写成叙述。不要照抄字幕原句，不要把对白按顺序粘成一篇。每句都要讲一件字幕里发生的事。\n'
+        '不要写空话：似乎、逐渐意识到、或许、改变命运、出现转机。\n'
+        '人名必须和字幕里的一致，不要新造名字，不要编造字幕里没有的情节。\n'
         f'{script}'
         f'大约 {low} 到 {high} 个字。\n'
         '直接输出正文。不要 JSON，不要标题，不要解释。\n\n'
@@ -231,12 +239,14 @@ def _write_prompt(block: str, style: str, style_prompt: str, low: int, high: int
     )
 
 
-def _expand_prompt(previous: str, low: int, high: int, *, simplified: bool) -> str:
+def _expand_prompt(previous: str, block: str, low: int, high: int, *, simplified: bool) -> str:
     script = '用简体中文。' if simplified else ''
     return (
-        f'这篇解说只有 {spoken_len(previous)} 个字。请扩写成 {low} 到 {high} 个字，从故事开头把原因和结果补上。\n'
-        f'仍然是第三人称解说，不要照抄字幕，不要编造。{script}只输出正文。\n\n'
-        + previous
+        f'这篇解说只有 {spoken_len(previous)} 个字。请对照全部字幕扩写成 {low} 到 {high} 个字。\n'
+        '补上开头漏掉的具体事件，再讲后面的冲突和结果。每句都要落到字幕里发生的事。\n'
+        '不要写似乎、逐渐意识到、或许、改变命运。不要编造字幕里没有的情节。'
+        f'{script}只输出正文。\n\n'
+        f'字幕：\n{block}\n\n上一稿：\n{previous}'
     )
 
 
@@ -334,7 +344,12 @@ def _is_meta(text: str) -> bool:
     return (not head) or head.startswith('首先') or '用户要求' in head or head.startswith('{') or '不要解释' in head
 
 
-def _commentary_problems(text: str, source: str, low: int, high: int) -> list[str]:
+def _opening_rows(rows) -> list:
+    count = max(4, len(rows) // 5)
+    return list(rows[:count])
+
+
+def _commentary_problems(text: str, source: str, low: int, high: int, rows=None) -> list[str]:
     problems: list[str] = []
     length = spoken_len(text)
     if _is_meta(text) or length < 12:
@@ -349,6 +364,18 @@ def _commentary_problems(text: str, source: str, low: int, high: int) -> list[st
         problems.append(f'大半是字幕对白拼接（重合 {overlap:.0%}）')
     if looks_like_plot_label(text):
         problems.append('在给片段下评论，而不是讲故事')
+    if any(phrase in text for phrase in _EMPTY_TALK):
+        problems.append('空话太多，没有讲具体的事')
+    first = _sentences(text)[:1]
+    if first and any(token in first[0] for token in ('是一名', '是一个')) and '？' not in first[0] and '吗' not in first[0]:
+        problems.append('开头没有钩子')
+    if rows:
+        opening = '\n'.join(getattr(row, 'text', '') or '' for row in _opening_rows(rows))
+        opening_grams = _cjk_grams(opening)
+        if len(opening_grams) >= 12:
+            cover = len(opening_grams & _cjk_grams(text)) / len(opening_grams)
+            if cover < 0.04:
+                problems.append('漏了开头')
     return problems
 
 
@@ -471,61 +498,112 @@ def _extract_prose(raw: str) -> str:
     return '\n'.join(lines).strip()
 
 
-def _best_row(sentence: str, rows, cursor: int) -> int:
+def _map_prompt(sentences: list[str], block: str) -> str:
+    numbered = '\n'.join(f'{index}. {sentence}' for index, sentence in enumerate(sentences, start=1))
+    return (
+        '给下面每一句解说标出它讲的是哪几行字幕。按解说的先后，行号必须往后走，不能所有句子都标同一行。\n'
+        '每行只写：序号 起始行-结束行。不要改解说，不要解释。\n\n'
+        f'解说：\n{numbered}\n\n字幕：\n{block}'
+    )
+
+
+def _parse_ranges(raw: str, sentence_count: int, row_count: int) -> list[tuple[int, int]] | None:
+    found: dict[int, tuple[int, int]] = {}
+    for line in str(raw or '').splitlines():
+        if len(re.sub(r'[^\u4e00-\u9fff]', '', line)) > 6:
+            continue
+        match = re.search(r'(\d+)\s*[.、]?\s*(\d+)\s*[-–~到]\s*(\d+)', line)
+        if not match:
+            continue
+        index, start, end = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        if index < 1 or index > sentence_count:
+            continue
+        start, end = sorted((start, end))
+        start = min(max(1, start), row_count)
+        end = min(max(start, end), row_count)
+        found[index] = (start - 1, end - 1)
+    if len(found) < max(1, sentence_count // 2):
+        return None
+    ranges: list[tuple[int, int]] = []
+    last = 0
+    for index in range(1, sentence_count + 1):
+        if index in found:
+            start, end = found[index]
+            start = min(row_count - 1, max(start, last))
+            end = min(row_count - 1, max(end, start))
+            last = start
+        else:
+            start = end = last
+        ranges.append((start, end))
+    starts = [item[0] for item in ranges]
+    if sentence_count >= 3 and row_count >= 8 and len(set(starts)) <= 1:
+        return None
+    return ranges
+
+
+def _band_match(sentence: str, rows, lo: int, hi: int) -> int:
+    """Best row inside this story slice. A miss stays in the slice instead of jumping to the end."""
+    lo = min(max(0, lo), len(rows) - 1)
+    hi = min(max(lo, hi), len(rows) - 1)
     grams = _cjk_grams(sentence)
-    best_index, best_score = cursor, 0.0
-    for index in range(max(0, cursor), len(rows)):
+    best_index, best_score = lo, 0.0
+    for index in range(lo, hi + 1):
         row_grams = _cjk_grams(getattr(rows[index], 'text', '') or '')
         score = (len(grams & row_grams) / len(grams)) if grams and row_grams else 0.0
-        if score > best_score + 0.02:
+        if score > best_score:
             best_score = score
             best_index = index
-    if best_score < 0.12:
-        return cursor
-    return best_index
+    return best_index if best_score >= 0.12 else lo
 
 
-def _align_segments(script: str, rows) -> list[NarrationSegment]:
-    """Put each sentence on the subtitle lines it actually talks about, long enough to say it."""
+def _align_segments(script: str, rows, ranges: list[tuple[int, int]] | None = None) -> list[NarrationSegment]:
+    """Place each sentence on the part of the story it tells, and keep moving forward."""
     sentences = _sentences(script)
     if not sentences or not rows:
         return []
     if len(sentences) > 40:
         sentences = sentences[:39] + [''.join(sentences[39:])]
-    matches: list[int] = []
-    cursor = 0
-    for sentence in sentences:
-        found = _best_row(sentence, rows, cursor)
-        matches.append(found)
-        cursor = found
-    for index in range(1, len(matches)):
-        if matches[index] < matches[index - 1]:
-            matches[index] = matches[index - 1]
+    count = len(sentences)
+    total = len(rows)
+    if not ranges or len(ranges) != count:
+        ranges = []
+        for index in range(count):
+            lo = min(total - 1, round(index * total / count))
+            hi = min(total - 1, max(lo, round((index + 1) * total / count) - 1))
+            if index > 0:
+                lo = min(total - 1, max(lo, ranges[-1][0]))
+                hi = max(hi, lo)
+            chosen = _band_match(sentences[index], rows, lo, hi)
+            if ranges and chosen <= ranges[-1][0] and ranges[-1][0] < total - 1:
+                chosen = min(total - 1, ranges[-1][0] + 1)
+            ranges.append((chosen, max(chosen, hi)))
     source_end = float(rows[-1].end)
     segments: list[NarrationSegment] = []
     for index, sentence in enumerate(sentences):
-        row_index = matches[index]
-        start = float(rows[row_index].start)
+        start_row, end_row = ranges[index]
+        start_row = min(max(0, start_row), total - 1)
+        end_row = min(max(start_row, end_row), total - 1)
+        start = float(rows[start_row].start)
         need = max(1.6, spoken_len(sentence) / 4.0)
         next_start = source_end
-        if index + 1 < len(matches) and matches[index + 1] > row_index:
-            next_start = float(rows[matches[index + 1]].start)
-        end = max(float(rows[row_index].end), start + 0.4)
+        if index + 1 < count and ranges[index + 1][0] > start_row:
+            next_start = float(rows[ranges[index + 1][0]].start)
+        end = max(float(rows[end_row].end), start + 0.4)
         room = next_start if next_start > start + 0.4 else source_end
-        end = min(max(end, start + need), room)
+        end = min(max(end, start + need), room if room > start else source_end)
         if end < start + 0.4:
-            end = min(source_end, start + 0.4)
-        quote = str(getattr(rows[row_index], 'text', '') or '')[:120]
+            end = min(source_end, start + max(need, 0.4))
+        quote = str(getattr(rows[start_row], 'text', '') or '')[:120]
         segments.append(NarrationSegment(
             id=f'n{index + 1}',
-            beat_id=f'r{row_index}',
+            beat_id=f'r{start_row}',
             audio_mode='narration',
             text=sentence[:800],
             quote=quote,
             start=round(start, 3),
             end=round(max(end, start + 0.4), 3),
-            start_row=row_index,
-            end_row=row_index,
+            start_row=start_row,
+            end_row=end_row,
             play_start=round(start, 3),
             play_end=round(max(end, start + 0.4), 3),
         ))
@@ -568,22 +646,27 @@ def build_narration_plan(
         text = _extract_prose(raw)
         return to_simplified_zh(text) if simplified else text
 
+    def problems_of(text: str) -> list[str]:
+        return _commentary_problems(text, source_text, low, high, doc.rows)
+
     def unacceptable(text: str) -> bool:
-        problems = _commentary_problems(text, source_text, low, high)
-        return (not text) or any(item == '没有写成解说' or item.startswith('大半是字幕') for item in problems)
+        problems = problems_of(text)
+        marks = ('没有写成解说', '大半是字幕', '漏了开头', '空话', '没有钩子')
+        return (not text) or any(any(item.startswith(mark) for mark in marks) for item in problems)
 
     script = ''
     try:
         script = clean(caller(_write_prompt(block, style, style_prompt, low, high, simplified=simplified)))
         rewrites = 0
-        while unacceptable(script) or (script and (spoken_len(script) < low or spoken_len(script) > high)):
+        while script is not None and (unacceptable(script) or (script and (spoken_len(script) < low or spoken_len(script) > high))):
             if rewrites >= 2:
                 break
             rewrites += 1
-            problems = _commentary_problems(script, source_text, low, high)
+            problems = problems_of(script)
             logger.info('narration plan path=llm-rewrite n=%s problems=%s', rewrites, '；'.join(problems))
-            if any(item.startswith('只有') for item in problems):
-                nxt = clean(caller(_expand_prompt(script, low, high, simplified=simplified)))
+            only_short = bool(problems) and all(item.startswith('只有') for item in problems)
+            if only_short:
+                nxt = clean(caller(_expand_prompt(script, block, low, high, simplified=simplified)))
             else:
                 nxt = clean(caller(_rewrite_prompt(script, problems, block, low, high, simplified=simplified)))
             if nxt and not _is_meta(nxt):
@@ -604,7 +687,9 @@ def build_narration_plan(
         if unacceptable(script) or spoken_len(script) > int(high * 1.15):
             raise ValueError('narration still not commentary')
         logger.info('narration plan path=%s chars=%s', 'llm-rewrite' if rewrites else 'llm', spoken_len(script))
-        segments = _align_segments(script, doc.rows)
+        sentences = _sentences(script)
+        ranges = _parse_ranges(caller(_map_prompt(sentences, block)), len(sentences), len(doc.rows))
+        segments = _align_segments(script, doc.rows, ranges)
         if not segments:
             raise ValueError('narration could not be aligned')
     except Exception as exc:  # noqa: BLE001 - a failed model must not look like a finished recap
