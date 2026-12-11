@@ -111,6 +111,14 @@ def repeat_failure(data) -> dict:
 def public_workspace(data) -> dict:
     """API workspace: public receipts, plus ``generation.repeat_failure`` for the failure page."""
     view = {**data, 'attempts': [public(a) for a in receipts(data)]}
+    story = view.get('story_map')
+    if isinstance(story, dict):
+        from backend.services.studio.story_map import public_story_map
+        view = {**view, 'story_map': public_story_map(story)}
+    narration = view.get('narration')
+    if isinstance(narration, dict):
+        from backend.services.studio.narration import public_narration
+        view = {**view, 'narration': public_narration(narration)}
     generation = view.get('generation')
     if isinstance(generation, dict):
         view = {**view, 'generation': {**generation, 'repeat_failure': repeat_failure(data)}}

@@ -1,0 +1,1303 @@
+"""Style-driven narration rough cut.
+
+One script explains the whole story. Some lines are voiceover over ducked
+picture, some leave the original dialogue, and the picture ranges stay on
+subtitle rows from the story map.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from backend.core.failure_codes import UserFacingError
+from backend.pipeline.editorial_v2.discourse_index import build_discourse_document
+from backend.pipeline.editorial_v2.quote_aligner import align_quote_to_row
+from backend.services.studio.narration_render import DUCK, TimedPiece, align_timeline, render_narrated_video, render_srt
+from backend.services.studio.subtitle_blur import clamp_band
+from backend.services.studio.rough_cut import RoughCutPlan, RoughSegment, draft_from_plan
+from backend.services.studio.languages import wants_simplified_chinese
+from backend.services.studio.story_map import (
+    StoryBeat,
+    StoryMap,
+    _parse_json,
+    default_llm,
+    load_entries,
+    looks_like_plot_label,
+    project_output_language,
+    public_story_map,
+)
+from backend.services.studio.tts import DEFAULT_VOICE, normalize_voice, synthesize as tts_synthesize
+
+logger = logging.getLogger(__name__)
+
+Style = Literal['suspense', 'compact_recap', 'casual', 'deep_analysis', 'custom']
+AudioMode = Literal['narration', 'original', 'mixed']
+Order = Literal['chronological', 'cold_open', 'custom']
+
+STYLE_GUIDES = {
+    'suspense': '悬疑解说。开头先抛一个让人想听下去的结果或疑点，再用人物名字把原因讲出来。像在讲故事，不要写影评。',
+    'compact_recap': '紧凑剧情解说。像短视频里的影视解说：用人物名字讲具体发生了什么，有钩子、有冲突、有反转。不要写成每段内容简介。',
+    'casual': '轻松吐槽。像跟朋友讲刚才这部剧，可以带一点态度，只讲字幕里发生的事，不要编造。',
+    'deep_analysis': '深度解说。仍然是在讲故事，顺手点出人物为什么这么做。不要写成论文，也不要给每一段下评论。',
+}
+
+
+class NarrationRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    style: Style = 'compact_recap'
+    style_prompt: str = Field(default='', max_length=2000)
+    target_duration: int = Field(default=90, ge=15, le=1800)
+    order: Order = 'chronological'
+    beat_ids: list[str] | None = Field(default=None, max_length=30)
+    voice: str = DEFAULT_VOICE
+    speed: float = Field(default=1.0, ge=0.8, le=1.3)
+    blur_subtitles: bool = True
+    blur_custom: bool = False
+    blur_top: float | None = Field(default=None, ge=0, le=0.95)
+    blur_height: float | None = Field(default=None, ge=0.06, le=0.4)
+
+    @model_validator(mode='after')
+    def custom_prompt(self):
+        self.voice = normalize_voice(self.voice)
+        if self.style == 'custom' and not self.style_prompt.strip():
+            raise UserFacingError('请写一下你想要的解说风格')
+        return self
+
+
+class NarrationSegmentUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: str = Field(pattern=r'^n\d+$', min_length=2, max_length=12)
+    text: str = Field(default='', max_length=800)
+    audio_mode: AudioMode
+
+
+class NarrationUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    segments: list[NarrationSegmentUpdate] = Field(min_length=1, max_length=48)
+    blur_subtitles: bool | None = None
+    blur_custom: bool | None = None
+    blur_top: float | None = Field(default=None, ge=0, le=0.95)
+    blur_height: float | None = Field(default=None, ge=0.06, le=0.4)
+
+
+class NarrationSegment(BaseModel):
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    id: str = Field(pattern=r'^n\d+$')
+    beat_id: str
+    audio_mode: AudioMode
+    text: str = Field(default='', max_length=800)
+    quote: str = Field(default='', max_length=200)
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    start_row: int = Field(default=0, ge=0)
+    end_row: int = Field(default=0, ge=0)
+    play_start: float = Field(default=0, ge=0)
+    play_end: float = Field(default=0, ge=0)
+    speed: float = Field(default=1, gt=0, le=1.2)
+    pad: float = Field(default=0, ge=0)
+    timeline_start: float = Field(default=0, ge=0)
+    timeline_end: float = Field(default=0, ge=0)
+    output_duration: float = Field(default=0, ge=0)
+    audio_duration: float = Field(default=0, ge=0)
+    audio_rel: str = ''
+
+    @model_validator(mode='after')
+    def interval(self):
+        if self.end - self.start < 0.1:
+            raise ValueError('解说片段至少需要 0.1 秒')
+        return self
+
+
+class NarrationPlan(BaseModel):
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+    version: Literal[1] = 1
+    status: Literal['idle', 'running', 'completed', 'synthesizing', 'ready', 'rendering', 'rendered', 'failed'] = 'idle'
+    run_id: str = ''
+    style: Style = 'compact_recap'
+    style_prompt: str = ''
+    target_duration: int = 90
+    order: Order = 'chronological'
+    voice: str = DEFAULT_VOICE
+    speed: float = Field(default=1, ge=0.8, le=1.3)
+    title: str = ''
+    script: str = ''
+    plan_source: Literal['llm', 'fallback', ''] = ''
+    segments: list[NarrationSegment] = Field(default_factory=list, max_length=48)
+    video_rel: str = ''
+    srt_rel: str = ''
+    draft_id: str = ''
+    error: str = ''
+    progress: int = Field(default=0, ge=0, le=100)
+    message: str = ''
+    blur_subtitles: bool = True
+    blur_custom: bool = False
+    blur_top: float | None = None
+    blur_height: float | None = None
+    blur_applied_top: float = Field(default=0, ge=0, le=1)
+    blur_applied_height: float = Field(default=0, ge=0, le=1)
+    blur_source: Literal['', 'detected', 'fallback', 'manual', 'off'] = ''
+    blur_message: str = ''
+    updated_at: str = ''
+
+_BLUR_KEYS = ('blur_subtitles', 'blur_custom', 'blur_top', 'blur_height')
+
+
+def _guide(style: str, style_prompt: str) -> str:
+    if style == 'custom':
+        return style_prompt.strip()
+    return STYLE_GUIDES.get(style, STYLE_GUIDES['compact_recap'])
+
+
+def _spoken_script(segments: list[NarrationSegment] | list[dict]) -> str:
+    lines = []
+    for segment in segments:
+        mode = segment.audio_mode if isinstance(segment, NarrationSegment) else segment.get('audio_mode')
+        text = (segment.text if isinstance(segment, NarrationSegment) else segment.get('text') or '').strip()
+        if text and mode != 'original':
+            lines.append(text)
+    return '\n'.join(lines)[:16000]
+
+
+def spoken_bounds(target_duration: float, speed: float = 1.0) -> tuple[int, int]:
+    """Chinese narration is about four characters a second. Target length is spoken text, not footage."""
+    rate = max(0.8, min(1.3, float(speed or 1)))
+    low = max(80, int(round(float(target_duration) * 3.9 * rate)))
+    high = max(low + 40, int(round(float(target_duration) * 4.7 * rate)))
+    return low, high
+
+
+def spoken_len(text: str) -> int:
+    return len(re.sub(r'\s+', '', text or ''))
+
+
+def beats_for_narration(story: StoryMap, order: str, beat_ids: list[str] | None, *, limit: int = 40) -> list[StoryBeat]:
+    """Every beat that carries the arc. Target duration does not drop connective scenes."""
+    by_id = {beat.id: beat for beat in story.beats}
+    if beat_ids:
+        chosen = [by_id[beat_id] for beat_id in beat_ids if beat_id in by_id]
+    else:
+        chosen = sorted(story.beats, key=lambda beat: (beat.start, beat.end))
+    if len(chosen) > limit:
+        must = {0, len(chosen) - 1}
+        for index, beat in enumerate(chosen):
+            if beat.role in ('setup', 'hook', 'turn', 'climax', 'resolution'):
+                must.add(index)
+        step = (len(chosen) - 1) / max(limit - 1, 1)
+        for slot in range(limit):
+            must.add(min(len(chosen) - 1, int(round(slot * step))))
+        ordered = sorted(must)
+        if len(ordered) > limit:
+            take = (len(ordered) - 1) / max(limit - 1, 1)
+            ordered = sorted({ordered[min(len(ordered) - 1, int(round(slot * take)))] for slot in range(limit)})
+        chosen = [chosen[index] for index in ordered]
+    if order == 'cold_open' and len(chosen) > 1:
+        climax = max(chosen, key=lambda beat: (beat.role == 'climax', beat.importance, -beat.start))
+        chosen = [climax, *[beat for beat in chosen if beat.id != climax.id]]
+    return chosen
+
+
+def _spoken_clauses(text: str, limit: int = 90) -> list[str]:
+    clauses = []
+    for part in re.split(r'[\s。！？!?]+', text or ''):
+        part = part.strip('，,、；;')
+        if len(part) >= 4 and not looks_like_plot_label(part):
+            clauses.append(part[:limit])
+    return clauses
+
+
+def _draft_event(beat: StoryBeat, footage: str, *, last: bool = False) -> str:
+    """Last-resort notes. Not narration, and the plan must say so."""
+    clauses = _spoken_clauses(footage, 80) or _spoken_clauses(beat.key_quote, 80) or _spoken_clauses(beat.summary, 80)
+    if not clauses:
+        return (beat.key_quote or beat.summary or '').strip()
+    return clauses[-1] if last else clauses[0]
+
+
+def _row_text(doc, start_row: int, end_row: int, limit: int) -> str:
+    if doc is None or not getattr(doc, 'rows', None):
+        return ''
+    start_row = max(0, min(start_row, len(doc.rows) - 1))
+    end_row = max(start_row, min(end_row, len(doc.rows) - 1))
+    text = ' '.join(doc.rows[index].text for index in range(start_row, end_row + 1))
+    return re.sub(r'\s+', ' ', text).strip()[:limit]
+
+
+def _subtitle_block(rows) -> str:
+    """Every subtitle, in order, including the opening the story map may have skipped."""
+    lines = []
+    for index, row in enumerate(rows, start=1):
+        lines.append(f'{index} | {float(row.start):.1f}-{float(row.end):.1f} | {row.text}')
+    return '\n'.join(lines)
+
+
+_EMPTY_TALK = ('似乎', '逐渐意识到', '或许', '改变命运', '出现转机', '十分欣赏', '故意装傻')
+# A previous prompt used this other story as a style sample. qwen3 copied it into the script.
+_LEAKED_EXAMPLE = ('婚礼进行到一半', '戒指当众', '她不是来结婚的', '那笔债是她弟弟')
+
+
+def _write_prompt(block: str, style: str, style_prompt: str, low: int, high: int, *, simplified: bool) -> str:
+    script = '全文使用简体中文，不要出现繁体字。\n' if simplified else ''
+    return (
+        '你是短视频影视解说博主。根据下面按时间排列的全部字幕，写一篇连贯的剧情解说口播。\n'
+        f'风格：{_guide(style, style_prompt)}\n'
+        '开头用一句钩子。从第一行字幕讲起，不要跳过开头。交代主人公是谁、发生了什么，再按故事顺序讲清起因、冲突、转折和结果。\n'
+        '用第三人称把对白改写成叙述。不要照抄字幕原句，不要把对白按顺序粘成一篇。每句都要讲一件字幕里发生的事。\n'
+        '不要写空话：似乎、逐渐意识到、或许、改变命运、出现转机。不要重复同一句。\n'
+        '人名必须和字幕里的一致，不要新造名字，不要编造字幕里没有的情节。\n'
+        f'{script}'
+        f'大约 {low} 到 {high} 个字。\n'
+        '直接输出正文。不要 JSON，不要标题，不要解释。\n\n'
+        f'字幕：\n{block}'
+    )
+
+
+def _expand_prompt(previous: str, block: str, low: int, high: int, *, simplified: bool) -> str:
+    script = '用简体中文。' if simplified else ''
+    return (
+        f'这篇解说只有 {spoken_len(previous)} 个字。请对照全部字幕扩写成 {low} 到 {high} 个字。\n'
+        '补上开头漏掉的具体事件，再讲后面的冲突和结果。每句都要落到字幕里发生的事。\n'
+        '不要写似乎、逐渐意识到、或许、改变命运。不要编造字幕里没有的情节。'
+        f'{script}只输出正文。\n\n'
+        f'字幕：\n{block}\n\n上一稿：\n{previous}'
+    )
+
+
+def _rewrite_prompt(previous: str, problems: list[str], block: str, low: int, high: int, *, simplified: bool) -> str:
+    script = '全文简体中文。\n' if simplified else ''
+    found = '\n'.join(f'- {item}' for item in problems) or '- 不像解说'
+    return (
+        '上一稿不能当解说。请改写成解说：第三人称叙述，从故事第一行讲起，把对白改写成讲述，不要照抄字幕。\n'
+        f'问题：\n{found}\n'
+        f'{script}'
+        f'压到 {low} 到 {high} 个字。人名只使用字幕里出现过的。不要编造字幕里没有的情节。只输出正文。\n\n'
+        f'字幕：\n{block}\n\n上一稿：\n{previous}'
+    )
+
+
+def _fact_prompt(script: str, block: str, low: int, high: int, *, simplified: bool) -> str:
+    script_rule = '改完仍用简体中文。' if simplified else ''
+    return (
+        '对照字幕核对下面的解说。删掉字幕里没有的情节，人名改成字幕里的写法，不要新造名字。\n'
+        '仍然是第三人称解说，不要改回对白拼接。'
+        f'{script_rule}大约 {low} 到 {high} 个字。只输出改正后的正文。\n\n'
+        f'解说：\n{script}\n\n字幕：\n{block}'
+    )
+
+
+def _ground_span(doc, beat: StoryBeat, quote: str) -> tuple[float, float, int, int, str]:
+    """Prefer the quote's subtitle row. Fall back to the beat, which is already quote-aligned."""
+    used = (quote or beat.key_quote or '').strip()[:200]
+    if doc is None or not getattr(doc, 'rows', None):
+        return beat.start, beat.end, beat.start_row, beat.end_row, used
+    if not used:
+        return beat.start, beat.end, beat.start_row, beat.end_row, used
+    target = max(0, min(len(doc.rows) - 1, (beat.start_row + beat.end_row) // 2))
+    radius = max(6, beat.end_row - beat.start_row + 4)
+    row, _score, matched = align_quote_to_row(doc, target, used, search_radius=radius, is_end=False)
+    if not matched:
+        return beat.start, beat.end, beat.start_row, beat.end_row, used
+    start_row = int(row)
+    end_row = max(start_row, min(len(doc.rows) - 1, max(beat.end_row, start_row)))
+    if beat.start_row <= start_row <= beat.end_row:
+        start_row = beat.start_row
+        end_row = beat.end_row
+    start = float(doc.rows[start_row].start)
+    end = float(doc.rows[end_row].end)
+    if end - start < 0.4:
+        end = max(end, start + 0.8)
+    return round(start, 3), round(end, 3), start_row, end_row, used
+
+
+def _note_recall(text: str, note: str) -> float:
+    """How much of a long clip-note is copied into the spoken line. Short concrete notes are allowed."""
+    def grams(value: str) -> set[str]:
+        compact = re.sub(r'[\s，。！？、,.!?:：；;「」"“”]', '', value or '')
+        if len(compact) < 2:
+            return set()
+        return {compact[i:i + 2] for i in range(len(compact) - 1)}
+
+    note_grams = grams(note)
+    if len(note_grams) < 6:
+        return 0.0
+    text_grams = grams(text)
+    if not text_grams:
+        return 0.0
+    return len(note_grams & text_grams) / len(note_grams)
+
+
+def _join_rows(rows: list[dict]) -> str:
+    return '\n'.join(str(row.get('text') or '').strip() for row in rows if str(row.get('text') or '').strip())
+
+
+def _fatal_problems(problems: list[str]) -> list[str]:
+    return [item for item in problems if not item.startswith('只有') and not item.startswith('连接词')]
+
+
+def _cjk_grams(text: str) -> set[str]:
+    compact = re.sub(r'[^\u4e00-\u9fff0-9A-Za-z]', '', text or '')
+    if len(compact) < 2:
+        return set()
+    return {compact[index:index + 2] for index in range(len(compact) - 1)}
+
+
+def subtitle_overlap(narration: str, source: str) -> float:
+    """Share of the narration's character pairs, counted in order, that already sit in the subtitles.
+
+    Repeated invented lines drag this down. A pasted dialogue scores near 1.
+    """
+    compact = re.sub(r'[^\u4e00-\u9fff0-9A-Za-z]', '', narration or '')
+    if len(compact) < 2:
+        return 0.0
+    known = _cjk_grams(source)
+    if not known:
+        return 0.0
+    hit = sum(1 for index in range(len(compact) - 1) if compact[index:index + 2] in known)
+    return hit / (len(compact) - 1)
+
+
+def _is_meta(text: str) -> bool:
+    head = (text or '').strip()[:80]
+    return (not head) or head.startswith('首先') or '用户要求' in head or head.startswith('{') or '不要解释' in head
+
+
+def _opening_rows(rows) -> list:
+    count = max(4, len(rows) // 5)
+    return list(rows[:count])
+
+
+def _commentary_problems(text: str, source: str, low: int, high: int, rows=None) -> list[str]:
+    problems: list[str] = []
+    length = spoken_len(text)
+    if _is_meta(text) or length < 12:
+        problems.append('没有写成解说')
+        return problems
+    if length < low:
+        problems.append(f'只有 {length} 个字，需要 {low} 到 {high} 个字')
+    if length > high:
+        problems.append(f'有 {length} 个字，超过 {high}，需要压短')
+    overlap = subtitle_overlap(text, source)
+    if overlap >= 0.62:
+        problems.append(f'大半是字幕对白拼接（重合 {overlap:.0%}）')
+    if length >= 40 and overlap < 0.18:
+        problems.append(f'大半对不上字幕（只有 {overlap:.0%} 能在字幕里找到），是编造')
+    if any(phrase in text for phrase in _LEAKED_EXAMPLE):
+        problems.append('写进了别的故事')
+    if _has_repeated_sentence(text):
+        problems.append('同一句反复出现')
+    if looks_like_plot_label(text):
+        problems.append('在给片段下评论，而不是讲故事')
+    if any(phrase in text for phrase in _EMPTY_TALK):
+        problems.append('空话太多，没有讲具体的事')
+    first = _sentences(text)[:1]
+    if first and any(token in first[0] for token in ('是一名', '是一个')) and '？' not in first[0] and '吗' not in first[0]:
+        problems.append('开头没有钩子')
+    if rows:
+        opening = '\n'.join(getattr(row, 'text', '') or '' for row in _opening_rows(rows))
+        opening_grams = _cjk_grams(opening)
+        if len(opening_grams) >= 12:
+            cover = len(opening_grams & _cjk_grams(text)) / len(opening_grams)
+            if cover < 0.04:
+                problems.append('漏了开头')
+    return problems
+
+
+def _sentences(script: str) -> list[str]:
+    """Split on sentence ends, but not inside quotation marks."""
+    opens = set('「『“')
+    closes = set('」』”')
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for char in (script or '').strip():
+        if char in opens:
+            depth += 1
+        elif char in closes:
+            depth = max(0, depth - 1)
+        elif char == '"':
+            depth = 0 if depth else 1
+        buf.append(char)
+        if depth == 0 and char in '。！？!?':
+            piece = ''.join(buf).strip()
+            if piece:
+                parts.append(piece)
+            buf = []
+    tail = ''.join(buf).strip()
+    if tail:
+        parts.append(tail)
+    merged: list[str] = []
+    for piece in parts:
+        if merged and piece[:1] in closes:
+            merged[-1] += piece
+        elif merged and spoken_len(piece) < 2:
+            merged[-1] += piece
+        else:
+            merged.append(piece)
+    return [piece for piece in merged if spoken_len(piece) >= 2]
+
+
+def _norm_sentence(text: str) -> str:
+    return re.sub(r'[^\u4e00-\u9fff0-9A-Za-z]', '', text or '')
+
+
+def _has_repeated_sentence(text: str) -> bool:
+    seen: dict[str, int] = {}
+    for piece in _sentences(text):
+        key = _norm_sentence(piece)
+        if len(key) < 8:
+            continue
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] >= 2:
+            return True
+    return False
+
+
+def _buckets(pieces: list[str], count: int) -> list[list[str]]:
+    if count <= 1:
+        return [pieces]
+    if len(pieces) >= count:
+        cuts = [round(index * len(pieces) / count) for index in range(count + 1)]
+        return [pieces[cuts[index]:cuts[index + 1]] for index in range(count)]
+    groups: list[list[str]] = [[] for _ in range(count)]
+    for index, piece in enumerate(pieces):
+        groups[index].append(piece)
+    return groups
+
+
+def _rows_from_script(script: str, beats: list[StoryBeat]) -> list[dict]:
+    """Cut one commentary into the footage it was written against. The words stay the model's."""
+    pieces = _sentences(script)
+    guard = 0
+    while pieces and len(pieces) < len(beats) and guard < len(beats) + 2:
+        guard += 1
+        longest = max(range(len(pieces)), key=lambda index: len(pieces[index]))
+        bits = [bit.strip() for bit in re.split(r'(?<=[，,])', pieces[longest]) if bit.strip()]
+        if len(bits) < 2:
+            break
+        pieces = pieces[:longest] + bits + pieces[longest + 1:]
+    if not pieces:
+        return []
+    rows = []
+    for beat, group in zip(beats, _buckets(pieces, len(beats))):
+        text = ''.join(group).strip()
+        if text:
+            rows.append({'beat_id': beat.id, 'text': text[:800], 'quote': beat.key_quote})
+    return rows
+
+
+def _usable_rows(parsed: dict, beats: list[StoryBeat]) -> list[dict]:
+    rows = parsed.get('segments') if isinstance(parsed, dict) else None
+    if not isinstance(rows, list):
+        return []
+    known = {beat.id for beat in beats}
+    found = [row for row in rows if isinstance(row, dict) and str(row.get('beat_id') or '') in known and str(row.get('text') or '').strip()]
+    if len(found) < max(1, len(beats) // 2):
+        return []
+    return found
+
+
+def _rows_from_model(parsed: dict | None, beats: list[StoryBeat]) -> list[dict]:
+    data = parsed if isinstance(parsed, dict) else {}
+    rows = _usable_rows(data, beats)
+    script = str(data.get('script') or '').strip()
+    script_rows = _rows_from_script(script, beats) if script else []
+    if not rows:
+        return script_rows
+    if not script_rows:
+        return rows
+    row_text = _join_rows(rows)
+    script_text = _join_rows(script_rows)
+    rows_bad = bool(_fatal_problems(_commentary_problems(row_text, beats, [])))
+    script_bad = bool(_fatal_problems(_commentary_problems(script_text, beats, [])))
+    if rows_bad and not script_bad:
+        return script_rows
+    return rows
+
+
+def _segments_from_rows(beats: list[StoryBeat], rows: list[dict], doc, *, simplified: bool) -> list[NarrationSegment]:
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+
+    by_beat = {}
+    for row in rows:
+        if isinstance(row, dict) and str(row.get('beat_id') or '') in {beat.id for beat in beats}:
+            by_beat[str(row['beat_id'])] = row
+    segments: list[NarrationSegment] = []
+    for index, beat in enumerate(beats):
+        raw = by_beat.get(beat.id) or {}
+        quote = str(raw.get('quote') or beat.key_quote or '')
+        text = str(raw.get('text') or '').strip()[:800]
+        if simplified:
+            quote = to_simplified_zh(quote)
+            text = to_simplified_zh(text)
+        start, end, start_row, end_row, quote = _ground_span(doc, beat, quote)
+        segments.append(NarrationSegment(
+            id=f'n{index + 1}',
+            beat_id=beat.id,
+            audio_mode='narration',
+            text=text,
+            quote=quote,
+            start=start,
+            end=max(end, start + 0.4),
+            start_row=start_row,
+            end_row=end_row,
+            play_start=start,
+            play_end=max(end, start + 0.4),
+        ))
+    return segments
+
+
+def _extract_prose(raw: str) -> str:
+    text = re.sub(r'<think>[\s\S]*?</think>', '', str(raw or ''), flags=re.IGNORECASE).strip()
+    fenced = re.search(r'```(?:json|text)?\s*([\s\S]*?)```', text)
+    if fenced:
+        text = fenced.group(1).strip()
+    parsed = _parse_json(text)
+    script = str(parsed.get('script') or '').strip()
+    if script and script not in {'...', '整篇口播', '正文'}:
+        text = script
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped in {'{', '}'} or stripped.startswith('```'):
+            continue
+        if stripped.startswith('首先') or '用户要求' in stripped:
+            continue
+        lines.append(stripped)
+    return '\n'.join(lines).strip()
+
+
+def _map_prompt(sentences: list[str], block: str) -> str:
+    numbered = '\n'.join(f'{index}. {sentence}' for index, sentence in enumerate(sentences, start=1))
+    return (
+        '给下面每一句解说标出它讲的是哪几行字幕。按解说的先后，行号必须往后走，不能所有句子都标同一行。\n'
+        '每行只写：序号 起始行-结束行。不要改解说，不要解释。\n\n'
+        f'解说：\n{numbered}\n\n字幕：\n{block}'
+    )
+
+
+def _parse_ranges(raw: str, sentence_count: int, row_count: int) -> list[tuple[int, int]] | None:
+    found: dict[int, tuple[int, int]] = {}
+    for line in str(raw or '').splitlines():
+        if len(re.sub(r'[^\u4e00-\u9fff]', '', line)) > 6:
+            continue
+        match = re.search(r'(\d+)\s*[.、]?\s*(\d+)\s*[-–~到]\s*(\d+)', line)
+        if not match:
+            continue
+        index, start, end = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        if index < 1 or index > sentence_count:
+            continue
+        start, end = sorted((start, end))
+        start = min(max(1, start), row_count)
+        end = min(max(start, end), row_count)
+        found[index] = (start - 1, end - 1)
+    if len(found) < max(1, sentence_count // 2):
+        return None
+    ranges: list[tuple[int, int]] = []
+    last = 0
+    for index in range(1, sentence_count + 1):
+        if index in found:
+            start, end = found[index]
+            start = min(row_count - 1, max(start, last))
+            end = min(row_count - 1, max(end, start))
+            last = start
+        else:
+            start = end = last
+        ranges.append((start, end))
+    starts = [item[0] for item in ranges]
+    if any(starts[index] < starts[index - 1] for index in range(1, len(starts))):
+        return None
+    if sentence_count >= 3 and row_count >= 8 and len(set(starts)) <= 1:
+        return None
+    # A map that never leaves the opening does not cover the story.
+    if row_count >= 12 and ranges[-1][1] < int(row_count * 0.55):
+        return None
+    return ranges
+
+
+def _band_match(sentence: str, rows, lo: int, hi: int) -> int:
+    """Best row inside this story slice. A miss stays in the slice instead of jumping to the end."""
+    lo = min(max(0, lo), len(rows) - 1)
+    hi = min(max(lo, hi), len(rows) - 1)
+    grams = _cjk_grams(sentence)
+    best_index, best_score = lo, 0.0
+    for index in range(lo, hi + 1):
+        row_grams = _cjk_grams(getattr(rows[index], 'text', '') or '')
+        score = (len(grams & row_grams) / len(grams)) if grams and row_grams else 0.0
+        if score > best_score:
+            best_score = score
+            best_index = index
+    return best_index if best_score >= 0.12 else lo
+
+
+def _align_segments(script: str, rows, ranges: list[tuple[int, int]] | None = None) -> list[NarrationSegment]:
+    """Place each sentence on the part of the story it tells, and keep moving forward."""
+    sentences = _sentences(script)
+    if not sentences or not rows:
+        return []
+    if len(sentences) > 40:
+        sentences = sentences[:39] + [''.join(sentences[39:])]
+    count = len(sentences)
+    total = len(rows)
+    if not ranges or len(ranges) != count:
+        ranges = []
+        for index in range(count):
+            lo = min(total - 1, round(index * total / count))
+            hi = min(total - 1, max(lo, round((index + 1) * total / count) - 1))
+            if index > 0:
+                lo = min(total - 1, max(lo, ranges[-1][0]))
+                hi = max(hi, lo)
+            chosen = _band_match(sentences[index], rows, lo, hi)
+            if ranges and chosen <= ranges[-1][0] and ranges[-1][0] < total - 1:
+                chosen = min(total - 1, ranges[-1][0] + 1)
+            ranges.append((chosen, max(chosen, hi)))
+    source_end = float(rows[-1].end)
+    segments: list[NarrationSegment] = []
+    for index, sentence in enumerate(sentences):
+        start_row, end_row = ranges[index]
+        start_row = min(max(0, start_row), total - 1)
+        end_row = min(max(start_row, end_row), total - 1)
+        start = float(rows[start_row].start)
+        need = max(1.6, spoken_len(sentence) / 4.0)
+        next_start = source_end
+        if index + 1 < count and ranges[index + 1][0] > start_row:
+            next_start = float(rows[ranges[index + 1][0]].start)
+        end = max(float(rows[end_row].end), start + 0.4)
+        room = next_start if next_start > start + 0.4 else source_end
+        end = min(max(end, start + need), room if room > start else source_end)
+        if end < start + 0.4:
+            end = min(source_end, start + max(need, 0.4))
+        quote = str(getattr(rows[start_row], 'text', '') or '')[:120]
+        segments.append(NarrationSegment(
+            id=f'n{index + 1}',
+            beat_id=f'r{start_row}',
+            audio_mode='narration',
+            text=sentence[:800],
+            quote=quote,
+            start=round(start, 3),
+            end=round(max(end, start + 0.4), 3),
+            start_row=start_row,
+            end_row=end_row,
+            play_start=round(start, 3),
+            play_end=round(max(end, start + 0.4), 3),
+        ))
+    return segments
+
+
+def build_narration_plan(
+    story: StoryMap,
+    entries: list[dict[str, Any]] | None,
+    *,
+    style: str = 'compact_recap',
+    style_prompt: str = '',
+    target_duration: int = 90,
+    order: str = 'chronological',
+    beat_ids: list[str] | None = None,
+    voice: str = DEFAULT_VOICE,
+    speed: float = 1.0,
+    llm=None,
+    language: str | None = None,
+) -> NarrationPlan:
+    if story.status != 'completed' or not story.beats:
+        raise UserFacingError('请先整理剧情地图，再生成解说粗剪')
+    beats_for_narration(story, order, beat_ids)
+    sample = ' '.join(str(entry.get('text') or '') for entry in (entries or [])[:80])
+    simplified = wants_simplified_chinese(language, f'{sample} {story.logline}')
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    if simplified and entries:
+        entries = [{**entry, 'text': to_simplified_zh(str(entry.get('text') or ''))} for entry in entries]
+    doc = build_discourse_document(entries or [])
+    if not doc.rows:
+        raise UserFacingError('没有可用字幕，无法生成解说')
+    low, high = spoken_bounds(target_duration, speed)
+    block = _subtitle_block(doc.rows)
+    source_text = '\n'.join(row.text for row in doc.rows)
+    caller = llm or default_llm
+    plan_source: Literal['llm', 'fallback'] = 'llm'
+    notice = ''
+
+    def clean(raw: str) -> str:
+        text = _extract_prose(raw)
+        return to_simplified_zh(text) if simplified else text
+
+    def problems_of(text: str) -> list[str]:
+        return _commentary_problems(text, source_text, low, high, doc.rows)
+
+    def unacceptable(text: str) -> bool:
+        problems = problems_of(text)
+        marks = ('没有写成解说', '大半是字幕', '大半对不上字幕', '写进了别的故事', '同一句反复', '漏了开头', '空话', '没有钩子')
+        return (not text) or any(any(item.startswith(mark) for mark in marks) for item in problems)
+
+    script = ''
+    try:
+        script = clean(caller(_write_prompt(block, style, style_prompt, low, high, simplified=simplified)))
+        rewrites = 0
+        while script is not None and (unacceptable(script) or (script and (spoken_len(script) < low or spoken_len(script) > high))):
+            if rewrites >= 2:
+                break
+            rewrites += 1
+            problems = problems_of(script)
+            logger.info('narration plan path=llm-rewrite n=%s problems=%s', rewrites, '；'.join(problems))
+            only_short = bool(problems) and all(item.startswith('只有') for item in problems)
+            if only_short:
+                nxt = clean(caller(_expand_prompt(script, block, low, high, simplified=simplified)))
+            else:
+                nxt = clean(caller(_rewrite_prompt(script, problems, block, low, high, simplified=simplified)))
+            if nxt and not _is_meta(nxt):
+                script = nxt
+            else:
+                break
+        if unacceptable(script):
+            raise ValueError('unusable narration')
+        checked = clean(caller(_fact_prompt(script, block, low, high, simplified=simplified)))
+        if checked and not _is_meta(checked) and not unacceptable(checked):
+            if low <= spoken_len(checked) <= high or subtitle_overlap(checked, source_text) <= subtitle_overlap(script, source_text):
+                script = checked
+        if spoken_len(script) > high:
+            logger.info('narration plan path=llm-compress chars=%s high=%s', spoken_len(script), high)
+            shorter = clean(caller(_rewrite_prompt(script, [f'有 {spoken_len(script)} 个字，超过 {high}，需要压短'], block, low, high, simplified=simplified)))
+            if shorter and not unacceptable(shorter) and spoken_len(shorter) <= spoken_len(script):
+                script = shorter
+        if unacceptable(script) or spoken_len(script) > int(high * 1.15):
+            raise ValueError('narration still not commentary')
+        logger.info('narration plan path=%s chars=%s', 'llm-rewrite' if rewrites else 'llm', spoken_len(script))
+        sentences = _sentences(script)
+        ranges = _parse_ranges(caller(_map_prompt(sentences, block)), len(sentences), len(doc.rows))
+        segments = _align_segments(script, doc.rows, ranges)
+        if not segments:
+            raise ValueError('narration could not be aligned')
+    except Exception as exc:  # noqa: BLE001 - a failed model must not look like a finished recap
+        logger.warning('narration plan path=fallback reason=%s', type(exc).__name__)
+        plan_source = 'fallback'
+        notice = '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。'
+        script = ''
+        segments = [NarrationSegment(
+            id='n1', beat_id='r0', audio_mode='narration', text='', quote='',
+            start=0, end=max(1.0, float(doc.rows[0].end)), start_row=0, end_row=0,
+            play_start=0, play_end=max(1.0, float(doc.rows[0].end)),
+        )]
+    title = (story.logline or '解说粗剪').strip()[:200] or '解说粗剪'
+    if simplified:
+        title = to_simplified_zh(title)
+        script = to_simplified_zh(script)
+    if plan_source == 'llm' and spoken_len(script) < low:
+        notice = f'解说只有 {spoken_len(script)} 个字，按目标时长还偏短，可以再生成一次。'
+    elif plan_source == 'llm' and spoken_len(script) > high:
+        notice = f'解说有 {spoken_len(script)} 个字，比目标时长长，可以再生成一次。'
+    plan = NarrationPlan(
+        status='completed',
+        style=style,  # type: ignore[arg-type]
+        style_prompt=style_prompt.strip()[:2000],
+        target_duration=int(target_duration),
+        order=order,  # type: ignore[arg-type]
+        voice=normalize_voice(voice),
+        speed=float(speed),
+        title=title,
+        script=script,
+        plan_source=plan_source,
+        message=notice,
+        segments=segments,
+    )
+    return _with_preview_timeline(plan, float(doc.rows[-1].end))
+
+
+def _with_preview_timeline(plan: NarrationPlan, source_duration: float | None) -> NarrationPlan:
+    pieces = []
+    for segment in plan.segments:
+        needed = segment.audio_duration
+        if needed <= 0 and segment.text.strip():
+            needed = max(1.2, len(re.sub(r'\s+', '', segment.text)) / 4.2 / max(plan.speed, 0.5))
+        pieces.append({
+            'start': segment.start,
+            'end': segment.end,
+            'needed': needed,
+            'audio_mode': segment.audio_mode,
+        })
+    duration = source_duration or max((segment.end for segment in plan.segments), default=0)
+    timed = align_timeline(pieces, duration)
+    segments = []
+    for segment, piece in zip(plan.segments, timed):
+        segments.append(segment.model_copy(update={
+            'play_start': piece.play_start,
+            'play_end': max(piece.play_end, piece.play_start + 0.1),
+            'speed': piece.speed,
+            'pad': piece.pad,
+            'timeline_start': piece.timeline_start,
+            'output_duration': piece.output_duration,
+            'timeline_end': round(piece.timeline_start + piece.output_duration, 3),
+        }))
+    return plan.model_copy(update={'segments': segments, 'script': _spoken_script(segments)})
+
+
+def _idle() -> dict[str, Any]:
+    return NarrationPlan(status='idle').model_dump()
+
+
+def public_narration(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return _idle()
+    status = raw.get('status') or 'idle'
+    if status == 'idle':
+        return _idle()
+    allowed = {'running', 'completed', 'synthesizing', 'ready', 'rendering', 'rendered', 'failed'}
+    known = {name: raw.get(name) for name in NarrationPlan.model_fields if name in raw}
+    known['status'] = status if status in allowed else 'failed'
+    try:
+        plan = NarrationPlan.model_validate(known)
+    except ValidationError:
+        view = _idle()
+        view['status'] = 'failed'
+        view['error'] = '解说方案已损坏，请重新生成'
+        return view
+    payload = plan.model_dump()
+    payload.pop('video_rel', None)
+    payload.pop('srt_rel', None)
+    payload['has_video'] = bool(raw.get('video_rel'))
+    payload['has_srt'] = bool(raw.get('srt_rel'))
+    for segment in payload['segments']:
+        segment['has_audio'] = bool(segment.pop('audio_rel', ''))
+    return payload
+
+
+def _load_plan(project_id: str) -> NarrationPlan:
+    from backend.services.studio import store
+    raw = store.read(project_id).get('narration')
+    if not isinstance(raw, dict) or raw.get('status') in (None, 'idle'):
+        raise UserFacingError('请先生成解说方案')
+    known = {name: raw.get(name) for name in NarrationPlan.model_fields if name in raw}
+    return NarrationPlan.model_validate(known)
+
+
+def _save(project_id: str, plan: NarrationPlan, *, run_id: str | None = None) -> None:
+    from backend.services.studio import store
+    payload = plan.model_dump()
+    payload['updated_at'] = store.now()
+    payload['instance'] = store.INSTANCE
+
+    def mutate(data):
+        current = data.get('narration') if isinstance(data.get('narration'), dict) else {}
+        if run_id is not None and current.get('run_id') not in (None, '', run_id):
+            return None
+        data['narration'] = payload
+        return payload
+
+    store.change(project_id, mutate)
+
+
+def _story(project_id: str) -> StoryMap:
+    from backend.services.studio import store
+    raw = store.read(project_id).get('story_map')
+    if isinstance(raw, dict) and raw.get('status') == 'running':
+        raise UserFacingError('剧情地图还在整理，完成后再生成解说')
+    view = public_story_map(raw)
+    if view.get('status') != 'completed':
+        raise UserFacingError('请先整理剧情地图，再生成解说粗剪')
+    return StoryMap.model_validate(view)
+
+
+def _source_duration(project_id: str) -> float:
+    from backend.services.studio import intelligence, jobs
+    try:
+        video = jobs.source(project_id)
+        probed = float(intelligence._probe(video).get('duration') or 0)
+    except (OSError, ValueError, FileNotFoundError):
+        probed = 0
+    return probed
+
+
+def get_narration(project_id: str) -> dict[str, Any]:
+    from backend.services.studio import store
+    raw = store.read(project_id).get('narration')
+    if isinstance(raw, dict) and raw.get('status') == 'running' and raw.get('instance') not in (None, '', store.INSTANCE):
+        def mutate(state):
+            current = state.get('narration') if isinstance(state.get('narration'), dict) else {}
+            if current.get('status') == 'running' and current.get('instance') != store.INSTANCE:
+                current = {**current, 'status': 'failed', 'error': '上次解说整理已中断，请重新生成', 'instance': store.INSTANCE}
+                state['narration'] = current
+            return current
+        raw = store.change(project_id, mutate)
+    return public_narration(raw)
+
+
+def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
+    from backend.services.studio import store
+    try:
+        story = _story(project_id)
+        entries = load_entries(project_id)
+        kwargs = dict(
+            style=request['style'],
+            style_prompt=request.get('style_prompt') or '',
+            target_duration=int(request['target_duration']),
+            order=request['order'],
+            beat_ids=request.get('beat_ids'),
+            voice=request['voice'],
+            speed=float(request['speed']),
+            llm=default_llm,
+            language=project_output_language(project_id),
+        )
+        plan = build_narration_plan(story, entries, **kwargs)
+        if plan.plan_source == 'fallback' or not (plan.script or '').strip():
+            logger.info('narration plan retry after empty fallback')
+            plan = build_narration_plan(story, entries, **kwargs)
+        if plan.plan_source == 'fallback' or not (plan.script or '').strip():
+            notice = plan.message or '解说模型没有写成可用的口播。请再生成一次。'
+            failed = NarrationPlan(status='failed', run_id=run_id, error=notice[:300], message=notice[:300])
+            failed.updated_at = store.now()
+            _save(project_id, failed, run_id=run_id)
+            return
+        plan = _with_preview_timeline(plan, _source_duration(project_id) or None)
+        stored = _safe_plan(project_id)
+        plan = plan.model_copy(update={key: getattr(stored, key) for key in _BLUR_KEYS})
+        plan.run_id = run_id
+        plan.status = 'completed'
+        plan.progress = 100
+        if not plan.message:
+            plan.message = '解说方案已生成，可以改词，再合成成片'
+        plan.updated_at = store.now()
+        _save(project_id, plan, run_id=run_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('narration plan failed (%s)', type(exc).__name__)
+        message = str(exc).strip() if isinstance(exc, UserFacingError) else '解说方案没有生成，请稍后重试'
+        failed = NarrationPlan(status='failed', run_id=run_id, error=message[:300], message=message[:300])
+        _save(project_id, failed, run_id=run_id)
+
+
+def start_narration(project_id: str, request: NarrationRequest) -> dict[str, Any]:
+    from backend.services.studio import jobs, store
+    _story(project_id)
+    run_id = uuid.uuid4().hex
+
+    def mutate(data):
+        current = data.get('narration') if isinstance(data.get('narration'), dict) else {}
+        if current.get('status') in ('running', 'synthesizing', 'rendering') and current.get('instance') == store.INSTANCE:
+            return current
+        fresh = NarrationPlan(
+            status='running', run_id=run_id, style=request.style, style_prompt=request.style_prompt,
+            target_duration=request.target_duration, order=request.order, voice=request.voice,
+            speed=request.speed, message='正在写一条完整解说',
+            blur_subtitles=request.blur_subtitles, blur_custom=request.blur_custom,
+            blur_top=request.blur_top, blur_height=request.blur_height,
+        ).model_dump()
+        data['narration'] = {**fresh, 'instance': store.INSTANCE, 'updated_at': store.now()}
+        return data['narration']
+
+    state = store.change(project_id, mutate)
+    if state.get('run_id') != run_id:
+        return public_narration(state)
+    try:
+        jobs.executor.submit(run_narration_job, project_id, run_id, request.model_dump())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('narration dispatch failed (%s)', type(exc).__name__)
+        _save(project_id, NarrationPlan(status='failed', run_id=run_id, error='解说方案没有启动，请重试'), run_id=run_id)
+        raise UserFacingError('解说方案没有启动，请重试') from None
+    return public_narration(state)
+
+
+def _blur_changes(plan: NarrationPlan, body: NarrationUpdate) -> dict[str, Any]:
+    if body.blur_subtitles is None and body.blur_custom is None:
+        return {}
+    changes: dict[str, Any] = {'blur_message': '', 'blur_source': ''}
+    if body.blur_subtitles is not None:
+        changes['blur_subtitles'] = body.blur_subtitles
+    if body.blur_custom is True:
+        top = body.blur_top if body.blur_top is not None else (plan.blur_top if plan.blur_top is not None else 0.70)
+        height = body.blur_height if body.blur_height is not None else (plan.blur_height if plan.blur_height is not None else 0.26)
+        top, height = clamp_band(top, height)
+        changes.update(blur_custom=True, blur_top=top, blur_height=height)
+    elif body.blur_custom is False:
+        changes.update(blur_custom=False, blur_top=None, blur_height=None)
+    return changes
+
+
+def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
+    plan = _load_plan(project_id)
+    if plan.status in ('running', 'synthesizing', 'rendering'):
+        raise UserFacingError('解说正在生成，请稍后再改')
+    by_id = {segment.id: segment for segment in plan.segments}
+    if [item.id for item in body.segments] and {item.id for item in body.segments} != set(by_id):
+        raise UserFacingError('解说片段不完整')
+    same_words = (
+        [item.id for item in body.segments] == [segment.id for segment in plan.segments]
+        and all(
+            item.text.strip()[:800] == segment.text and item.audio_mode == segment.audio_mode
+            for item, segment in zip(body.segments, plan.segments)
+        )
+    )
+    blur = _blur_changes(plan, body)
+    if same_words:
+        if blur:
+            plan = plan.model_copy(update=blur)
+            _save(project_id, plan)
+        return public_narration(plan.model_dump())
+    ordered: list[NarrationSegment] = []
+    for index, item in enumerate(body.segments, start=1):
+        current = by_id[item.id].model_copy(update={
+            'text': item.text.strip()[:800],
+            'audio_mode': item.audio_mode,
+            'audio_rel': '',
+            'audio_duration': 0,
+            'id': f'n{index}',
+        })
+        ordered.append(current)
+    plan = plan.model_copy(update={
+        'segments': ordered,
+        'status': 'completed',
+        'video_rel': '',
+        'srt_rel': '',
+        'draft_id': plan.draft_id,
+        'error': '',
+        'progress': 100,
+        'message': '解说已更新',
+        **blur,
+    })
+    plan = _with_preview_timeline(plan, _source_duration(project_id) or None)
+    _save(project_id, plan)
+    _clear_audio(project_id)
+    return public_narration(plan.model_dump())
+
+
+def _clear_audio(project_id: str) -> None:
+    from backend.services.studio import store
+    folder = store.directory(project_id) / 'narration' / 'audio'
+    if not folder.is_dir():
+        return
+    for path in folder.glob('*.mp3'):
+        path.unlink(missing_ok=True)
+
+
+def _synthesize_plan(project_id: str, plan: NarrationPlan, run_id: str) -> NarrationPlan:
+    from backend.services.studio import store
+    root = store.directory(project_id)
+    segments: list[NarrationSegment] = []
+    total = max(1, len(plan.segments))
+    for index, segment in enumerate(plan.segments):
+        audio_rel = ''
+        duration = 0.0
+        if segment.audio_mode != 'original' and segment.text.strip():
+            dest = root / 'narration' / 'audio' / f'{segment.id}.mp3'
+            duration = float(tts_synthesize(segment.text, plan.voice, plan.speed, dest))
+            audio_rel = f'narration/audio/{segment.id}.mp3'
+        segments.append(segment.model_copy(update={'audio_duration': duration, 'audio_rel': audio_rel}))
+        partial = plan.model_copy(update={
+            'segments': segments + list(plan.segments[index + 1:]),
+            'status': 'synthesizing',
+            'progress': int((index + 1) / total * 70),
+            'message': f'正在合成配音 {index + 1}/{total}',
+            'run_id': run_id,
+        })
+        _save(project_id, partial, run_id=run_id)
+    plan = plan.model_copy(update={'segments': segments, 'run_id': run_id})
+    return _with_preview_timeline(plan, _source_duration(project_id) or None)
+
+
+def run_synthesize_job(project_id: str, run_id: str) -> None:
+    try:
+        plan = _load_plan(project_id)
+        if plan.run_id and plan.run_id != run_id and plan.status == 'synthesizing':
+            return
+        ready = _synthesize_plan(project_id, plan, run_id)
+        ready.status = 'ready'
+        ready.progress = 100
+        ready.message = '配音已合成，可以试听'
+        ready.error = ''
+        _save(project_id, ready, run_id=run_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('narration synthesize failed (%s)', type(exc).__name__)
+        message = str(exc).strip() if isinstance(exc, UserFacingError) else '配音没有合成，请稍后重试'
+        current = _safe_plan(project_id)
+        current.status = 'failed'
+        current.error = message[:300]
+        current.message = message[:300]
+        current.run_id = run_id
+        _save(project_id, current, run_id=run_id)
+
+
+def _safe_plan(project_id: str) -> NarrationPlan:
+    try:
+        return _load_plan(project_id)
+    except (UserFacingError, ValidationError):
+        return NarrationPlan(status='failed')
+
+
+def start_synthesize(project_id: str) -> dict[str, Any]:
+    from backend.services.studio import jobs, store
+    plan = _load_plan(project_id)
+    if plan.status in ('running', 'synthesizing', 'rendering'):
+        raise UserFacingError('解说正在生成，请稍后再试')
+    if not any(segment.audio_mode != 'original' and segment.text.strip() for segment in plan.segments):
+        raise UserFacingError('没有需要朗读的解说词')
+    run_id = uuid.uuid4().hex
+    plan.status = 'synthesizing'
+    plan.run_id = run_id
+    plan.progress = 1
+    plan.message = '正在合成配音'
+    plan.video_rel = ''
+    _save(project_id, plan)
+    jobs.executor.submit(run_synthesize_job, project_id, run_id)
+    return public_narration({**plan.model_dump(), 'instance': store.INSTANCE})
+
+
+def _pieces(plan: NarrationPlan) -> tuple[list[TimedPiece], list[str | None]]:
+    pieces: list[TimedPiece] = []
+    voices: list[str | None] = []
+    for segment in plan.segments:
+        pieces.append(TimedPiece(
+            play_start=segment.play_start or segment.start,
+            play_end=segment.play_end or segment.end,
+            speed=segment.speed or 1,
+            pad=segment.pad or 0,
+            output_duration=segment.output_duration or max(0.1, (segment.play_end or segment.end) - (segment.play_start or segment.start)),
+            timeline_start=segment.timeline_start,
+            duck=DUCK.get(segment.audio_mode, 0.0),
+        ))
+        voices.append(segment.audio_rel or None)
+    return pieces, voices
+
+
+def run_render_job(project_id: str, run_id: str) -> None:
+    from backend.services.studio import jobs, store
+    try:
+        plan = _load_plan(project_id)
+        if not any(segment.audio_rel for segment in plan.segments):
+            plan = _synthesize_plan(project_id, plan, run_id)
+        plan.status = 'rendering'
+        plan.run_id = run_id
+        plan.progress = 80
+        plan.message = '正在把解说和画面合成一条成片'
+        _save(project_id, plan, run_id=run_id)
+        video = jobs.source(project_id)
+        root = store.directory(project_id)
+        pieces, rels = _pieces(plan)
+        voice_paths = [(root / rel) if rel else None for rel in rels]
+        output = root / 'narration' / 'rough.mp4'
+        manual = (plan.blur_top, plan.blur_height) if plan.blur_custom and plan.blur_top is not None and plan.blur_height is not None else None
+        rendered = render_narrated_video(
+            video, pieces, voice_paths, output,
+            subtitle_blur=plan.blur_subtitles,
+            subtitle_band=manual,
+        )
+        plan.blur_source = rendered.get('blur_source') or ''
+        plan.blur_applied_top = float(rendered.get('blur_top') or 0)
+        plan.blur_applied_height = float(rendered.get('blur_height') or 0)
+        plan.blur_message = str(rendered.get('blur_message') or '')
+        cues = [
+            (segment.timeline_start, segment.timeline_end, segment.text)
+            for segment in plan.segments
+            if segment.audio_mode != 'original' and segment.text.strip()
+        ]
+        srt_path = root / 'narration' / 'narration.srt'
+        srt_path.write_text(render_srt(cues), encoding='utf-8')
+        draft_id = _save_picture_draft(project_id, plan, video)
+        plan.status = 'rendered'
+        plan.progress = 100
+        plan.video_rel = 'narration/rough.mp4'
+        plan.srt_rel = 'narration/narration.srt'
+        plan.draft_id = draft_id
+        plan.error = ''
+        plan.message = '解说成片已生成' if not plan.blur_message else f'解说成片已生成。{plan.blur_message}'
+        _save(project_id, plan, run_id=run_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('narration render failed (%s)', type(exc).__name__)
+        message = str(exc).strip() if isinstance(exc, UserFacingError) else '解说成片没有合成完成，请稍后重试'
+        current = _safe_plan(project_id)
+        current.status = 'failed'
+        current.error = message[:300]
+        current.message = message[:300]
+        current.run_id = run_id
+        _save(project_id, current, run_id=run_id)
+
+
+def _save_picture_draft(project_id: str, plan: NarrationPlan, video) -> str:
+    from backend.services.studio import intelligence, store
+    segments = []
+    for segment in plan.segments:
+        start = segment.play_start or segment.start
+        end = segment.play_end or segment.end
+        if end - start < 0.1:
+            end = start + 0.1
+        role = 'hook' if segment.audio_mode == 'narration' and segment.id == plan.segments[0].id else 'body'
+        if segment.audio_mode == 'original':
+            role = 'climax'
+        segments.append(RoughSegment(
+            beat_id=segment.beat_id,
+            label=(segment.text or segment.quote or '片段')[:120] or '片段',
+            summary=(segment.text or segment.quote or '')[:1000],
+            beat_role='climax' if segment.audio_mode == 'original' else 'rising',
+            scene_role=role,
+            start=start,
+            end=end,
+        ))
+    rough = RoughCutPlan(
+        order=plan.order,
+        target_duration=float(plan.target_duration),
+        title=plan.title or '解说粗剪',
+        hook=(plan.script.split('\n')[0] if plan.script else '')[:120],
+        segments=segments,
+    )
+    draft = draft_from_plan(rough, title=plan.title or '解说粗剪')
+    draft = draft.model_copy(update={'origin': 'narration'})
+    probed = 0.0
+    try:
+        probed = float(intelligence._probe(video).get('duration') or 0)
+    except (OSError, ValueError):
+        probed = 0
+    duration = probed if probed > 0 else max(scene.end for scene in draft.scenes)
+    intelligence.validate_scenes(draft.scenes, duration)
+    saved = store.save_draft(project_id, draft, create=True)
+    return str(saved.get('id') or draft.id)
+
+
+def start_render(project_id: str) -> dict[str, Any]:
+    from backend.services.studio import jobs
+    plan = _load_plan(project_id)
+    if plan.status in ('running', 'synthesizing', 'rendering'):
+        raise UserFacingError('解说正在生成，请稍后再试')
+    if not plan.segments:
+        raise UserFacingError('请先生成解说方案')
+    run_id = uuid.uuid4().hex
+    plan.status = 'rendering'
+    plan.run_id = run_id
+    plan.progress = 5
+    plan.message = '正在合成配音并渲染成片'
+    plan.error = ''
+    _save(project_id, plan)
+    jobs.render_executor.submit(run_render_job, project_id, run_id)
+    return public_narration(plan.model_dump())
+
+
+def _project_file(project_id: str, relative: str) -> Path:
+    from backend.services.studio import store
+    root = store.directory(project_id).resolve()
+    path = (root / relative).resolve()
+    if root not in path.parents and path != root:
+        raise FileNotFoundError('文件不存在')
+    if not path.is_file():
+        raise FileNotFoundError('文件不存在')
+    return path
+
+
+def narration_audio(project_id: str, segment_id: str) -> Path:
+    if not segment_id.startswith('n') or not segment_id[1:].isdigit():
+        raise FileNotFoundError('文件不存在')
+    plan = _load_plan(project_id)
+    segment = next((item for item in plan.segments if item.id == segment_id), None)
+    if segment is None or not segment.audio_rel:
+        raise FileNotFoundError('旁白还没有合成')
+    return _project_file(project_id, segment.audio_rel)
+
+
+def narration_video(project_id: str) -> Path:
+    plan = _load_plan(project_id)
+    if not plan.video_rel:
+        raise FileNotFoundError('解说成片还没有生成')
+    return _project_file(project_id, plan.video_rel)
+
+
+def narration_srt(project_id: str) -> Path:
+    plan = _load_plan(project_id)
+    if not plan.srt_rel:
+        raise FileNotFoundError('解说字幕还没有生成')
+    return _project_file(project_id, plan.srt_rel)

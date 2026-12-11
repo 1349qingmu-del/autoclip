@@ -27,6 +27,142 @@
   grid-template-columns: repeat(3, 1fr);
 }
 
+.studio-wb-inspector-tabs--4 .ac-seg {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.studio-story-page {
+  margin: 8px 0 28px;
+  padding: 20px 22px;
+  border: 1px solid var(--ac-line);
+  border-radius: 16px;
+  background: var(--ac-card);
+}
+
+.studio-story-head,
+.studio-story-cut {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.studio-story-head h3,
+.studio-story-cut h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.studio-story-head p,
+.studio-story-logline {
+  margin: 6px 0 0;
+  color: var(--ac-sub);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.studio-story-logline { margin: 14px 0 8px; color: var(--ac-ink); }
+
+.studio-story-switch { margin: 14px 0 10px; }
+
+.studio-story-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; }
+
+.studio-story-beat {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  border: 1px solid var(--ac-line);
+  border-radius: 12px;
+  background: var(--ac-bg);
+}
+
+.studio-story-beat-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+
+.studio-story-beat-main b {
+  display: block;
+  margin-top: 4px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.studio-story-beat-main p,
+.studio-story-beat-main .meta {
+  margin: 4px 0 0;
+  color: var(--ac-sub);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.studio-story-beat-main .meta { margin-top: 0; color: var(--ac-muted); }
+
+.studio-story-beat:hover { border-color: var(--ac-sub); }
+
+.studio-story-beat-move {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding-right: 8px;
+}
+
+.studio-story-beat-move button {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--ac-line);
+  background: var(--ac-card);
+  color: var(--ac-sub);
+  cursor: pointer;
+}
+
+.studio-story-beat-move button:disabled { opacity: .35; cursor: default; }
+
+.studio-story-cut {
+  flex-direction: column;
+  padding-top: 8px;
+  border-top: 1px solid var(--ac-line);
+}
+
+.studio-story-duration {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.studio-story-duration input { width: 96px; }
+
+.studio-story-styles .ac-seg { display: flex; flex-wrap: wrap; width: 100%; }
+.studio-narration-line { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
+.studio-narration-line textarea, .studio-narration-line select, .studio-story-cut select {
+  border: 1px solid var(--ac-line); background: var(--ac-card); color: var(--ac-ink);
+  border-radius: 10px; padding: 8px 10px; font: inherit;
+}
+.studio-narration-line audio, .studio-narration-player video { width: 100%; margin-top: 8px; border-radius: 12px; background: var(--ac-bg); }
+.studio-narration-player a { color: var(--ac-sub); font-size: 13px; }
+.studio-narration-script { white-space: pre-wrap; margin: 8px 0 12px; color: var(--ac-ink); font-size: 14px; line-height: 1.55; }
+.studio-narration-blur { margin: 4px 0 16px; padding-top: 12px; border-top: 1px solid var(--ac-line); }
+.studio-narration-blur-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.studio-narration-blur-head b { display: block; color: var(--ac-ink); font-size: 14px; font-weight: 500; }
+.studio-narration-blur-head p, .studio-narration-blur .studio-muted { margin: 4px 0 0; }
+.studio-narration-slider { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; color: var(--ac-sub); font-size: 12.5px; }
+.studio-narration-slider input[type=range] { width: 100%; accent-color: var(--ac-ink); }
+.studio-narration-slider-ends { display: flex; justify-content: space-between; color: var(--ac-muted); font-size: 12px; }
+.studio-narration-line .meta { border: 0; background: transparent; color: var(--ac-muted); text-align: left; padding: 0; cursor: pointer; font-size: 12.5px; }
+
 .studio-wb-inspector-tabs .ac-seg button {
   justify-content: center;
   padding-left: 4px;

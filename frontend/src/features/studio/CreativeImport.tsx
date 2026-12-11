@@ -580,7 +580,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
     setPending(null)
     if (trigger) trackOneClickUndone({ trigger }, flagAssigned('one_click_paste_start'))
   }
-  const submit = async (trigger: 'paste' | 'drop' | 'button' = 'button', fresh?: ImportReadiness | null, confirmed = false) => {
+  const submit = async (trigger: 'paste' | 'drop' | 'button' = 'button', fresh?: ImportReadiness | null, confirmed = false, storyCut = false) => {
     if (starting.current || inspectingSubmit.current) return
     if (trigger === 'button') setPending(null)
     let preview = urlPreview
@@ -613,7 +613,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
       recover.open(check!.code, check!.model)
       return
     }
-    if (platforms.includes('youtube_long') && !confirmed) {
+    if (!storyCut && platforms.includes('youtube_long') && !confirmed) {
       if (!readyToStart(trigger, undefined, fresh ?? readiness, preview)) return
       setLongGate(prev => ({ ...prev, open: true, trigger }))
       return
@@ -623,7 +623,8 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
       ? (typeof preview?.duration === 'number' ? preview.duration : null)
       : longGate.durationSec
     if (
-      !confirmed
+      !storyCut
+      && !confirmed
       && !firstWindowDecided.current
       && shouldSuggestFirstWindow(hasSuccessHistory(), durationForWindow)
     ) {
@@ -660,7 +661,8 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
       body.append('goal', replayOrigin ? 'auto' : options.goal); body.append('language', options.language); body.append('instruction', options.instruction)
       if (options.skip_transcription) body.append('skip_transcription', 'true')
       platforms.forEach(platform => body.append('platforms', platform))
-      body.append('auto_start', 'true')
+      body.append('auto_start', storyCut ? 'false' : 'true')
+      if (storyCut) body.append('story_cut', 'true')
       body.append('portrait_style', options.portrait_style || 'auto')
       const portraitChosen = platforms.some(platform => !['bilibili', 'youtube_long', 'original'].includes(platform))
       const styleKey = templatesOn && visualOn && portraitChosen ? (effectiveSource === 'file' ? (file ? `file:${file.name}:${file.size}:${file.lastModified}` : null) : (url.trim() ? `url:${url.trim()}` : null)) : null
@@ -1086,7 +1088,7 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
         {platforms.includes('youtube_long') && <p className="studio-muted" role="note">{longFormNotice(longGate.durationSec, platforms)}</p>}
         {assist && <details className="studio-details" open><summary>{t("下载遇到登录限制时")}</summary><BrowserCookieControl assist browser={browser} busy={busy} onChange={setBrowser} selectRef={browserRef} /></details>}
         {pending && <div className="ac-undo" role="status"><span>{t('即将开始制作。')}</span><button type="button" className="ac-undo-action" onClick={undo}>{t('撤销')}</button></div>}
-        <div className="studio-row studio-import-bottom"><div><span className="studio-muted">{t('会按所选平台自动制作，数量由素材内容决定。')}</span>{!hidePreferences && <button className="studio-link studio-preferences-link" disabled={busy} onClick={()=>setPreferences(true)}>{t("高级偏好")}</button>}</div>{!hidePrimaryCta && <Btn variant="cta" disabled={!settled} loading={busy} onClick={() => submit('button')}>{!settled ? t('正在确认导入条件…') : busy && activeRemote ? t('channels.directWorking') : busy ? t("正在生成") : replayOrigin ? t("replays.generate") : t("生成成片")}</Btn>}</div>
+        <div className="studio-row studio-import-bottom"><div><span className="studio-muted">{t('会按所选平台自动制作，数量由素材内容决定。')}</span>{!hidePreferences && <button className="studio-link studio-preferences-link" disabled={busy} onClick={()=>setPreferences(true)}>{t("高级偏好")}</button>}</div>{!hidePrimaryCta && <div className="studio-actions"><Btn disabled={!settled} loading={busy} data-testid="story-cut-submit" onClick={() => void submit('button', undefined, true, true)}>{t('studio.import.story_cut')}</Btn><Btn variant="cta" disabled={!settled} loading={busy} onClick={() => submit('button')}>{!settled ? t('正在确认导入条件…') : busy && activeRemote ? t('channels.directWorking') : busy ? t("正在生成") : replayOrigin ? t("replays.generate") : t("生成成片")}</Btn></div>}</div>
         <TranscriptionGatePrompt state={recovery} busy={busy} onInstall={() => recover.install()} onRetry={() => recover.retry()} onContinue={() => continueAfterRecovery(null)} navigate={openSettings} onAttach={() => subtitleInput.current?.click()}/>
         {error&&<p className="studio-error" role="alert">{error}</p>}
       </div>
@@ -1446,11 +1448,17 @@ export default function CreativeImport({ onImported, blocked = false, onBlocked,
 
         <div className="ac-launcher-cta">
           {!hidePrimaryCta && (
-            <Btn variant="cta" data-testid="launcher-submit-btn" disabled={!settled} loading={busy} onClick={() => submit('button')}>
-              {!settled ? t('正在确认导入条件…') : busy && activeRemote ? t('channels.directWorking') : busy ? t("正在生成") : replayOrigin ? t("replays.generate") : t("生成成片")}
-            </Btn>
+            <>
+              <Btn data-testid="launcher-story-cut-btn" disabled={!settled} loading={busy} onClick={() => void submit('button', undefined, true, true)}>
+                {t('studio.import.story_cut')}
+              </Btn>
+              <Btn variant="cta" data-testid="launcher-submit-btn" disabled={!settled} loading={busy} onClick={() => submit('button')}>
+                {!settled ? t('正在确认导入条件…') : busy && activeRemote ? t('channels.directWorking') : busy ? t("正在生成") : replayOrigin ? t("replays.generate") : t("生成成片")}
+              </Btn>
+            </>
           )}
         </div>
+        {!hidePrimaryCta && <p className="studio-muted ac-launcher-story-hint">{t('studio.import.story_cut_hint')}</p>}
       </div>
     </div>
     {persistentQueueBanner}

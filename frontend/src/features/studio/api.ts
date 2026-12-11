@@ -6,7 +6,7 @@ import { workflow } from '../../analytics/observer'
 import api from '../../services/api'
 import type { ImportReadiness } from './importReadiness'
 import { probeConfig } from './transcriptionRecovery'
-import { Draft, Workspace, RenderJob, Language, CandidateList, ImportOptions, Goal, AnalysisMode, AnalysisPreferences, SubtitleCue, FramingStatus, AutoFrameResult, PlatformStrategySummary, OutputVariant, PostCopy, HookPackage } from './types'
+import { Draft, Workspace, RenderJob, Language, CandidateList, ImportOptions, Goal, AnalysisMode, AnalysisPreferences, SubtitleCue, FramingStatus, AutoFrameResult, PlatformStrategySummary, OutputVariant, PostCopy, HookPackage, RoughCutOrder, StoryMap, NarrationPlan, NarrationStyle, NarrationAudioMode } from './types'
 import { noteWorkspaceCompletion } from './noticeRuntime'
 import { effectiveSubtitles } from './subtitleState'
 import type { DurableImportQueue, DurableQueueBatch, DurableQueueItem, DurableQueueItemInput } from './batchImportQueue'
@@ -191,6 +191,19 @@ signal); every HTTP answer (even a 500) is seen. */
   correctPlan: (pid: string, body: ImportOptions) => observeStudioOperation('studio_plan_update', () => api.put<unknown, { analysis_run_id?: string }>(`/studio/${pid}/plan`, body), (_result, props) => workflow.watch('studio-screen', pid, undefined, undefined, props, true, _result.analysis_run_id), {...workflow.context(pid), goal: body.goal, aspect: body.aspect || 'auto'}),
   /** Persist the first ETA so studio_generation_finished can carry eta_initial_min / eta_error_ratio. */
   reportEta: (pid: string, etaInitialMin: number) => api.put(`/studio/${pid}/eta`, { eta_initial_min: etaInitialMin }),
+  storyMap: (pid: string): Promise<StoryMap> => api.get(`/studio/${pid}/story-map`),
+  startStoryMap: (pid: string): Promise<StoryMap> => api.post(`/studio/${pid}/story-map`),
+  roughCut: (pid: string, body: { target_duration: number; order: RoughCutOrder; instruction?: string; beat_ids?: string[]; title?: string }): Promise<Draft> =>
+    api.post(`/studio/${pid}/rough-cut`, body, { timeout: 180000 }),
+  narration: (pid: string): Promise<NarrationPlan> => api.get(`/studio/${pid}/narration`),
+  startNarration: (pid: string, body: { style: NarrationStyle; style_prompt?: string; target_duration: number; order: RoughCutOrder; beat_ids?: string[]; voice: string; speed: number; blur_subtitles?: boolean; blur_custom?: boolean; blur_top?: number | null; blur_height?: number | null }): Promise<NarrationPlan> =>
+    api.post(`/studio/${pid}/narration`, body),
+  saveNarration: (pid: string, body: { segments: { id: string; text: string; audio_mode: NarrationAudioMode }[]; blur_subtitles?: boolean; blur_custom?: boolean; blur_top?: number | null; blur_height?: number | null }): Promise<NarrationPlan> =>
+    api.put(`/studio/${pid}/narration`, body),
+  synthesizeNarration: (pid: string): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/synthesize`),
+  renderNarration: (pid: string): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/render`, {}, { timeout: 30000 }),
+  narrationAudio: (pid: string, segmentId: string) => `${api.defaults.baseURL}/studio/${encodeURIComponent(pid)}/narration/audio/${encodeURIComponent(segmentId)}`,
+  narrationVideo: (pid: string) => `${api.defaults.baseURL}/studio/${encodeURIComponent(pid)}/narration/video`,
   analyze: (pid: string, automatic = false) => observeStudioOperation('studio_rescreen', () => api.post<unknown, { analysis_run_id?: string }>(`/studio/${pid}/analyze`), (_result, props) => {
     workflow.watch('studio-screen', pid, undefined, undefined, props, true, _result.analysis_run_id)
     if (automatic) workflow.watch('studio-generation', pid, undefined, undefined, props, false, _result.analysis_run_id)

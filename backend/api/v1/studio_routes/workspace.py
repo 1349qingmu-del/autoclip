@@ -21,6 +21,8 @@ from backend.services.studio.models import (
     RegeneratePostCopyRequest,
     Scene,
 )
+from backend.services.studio.narration import NarrationRequest, NarrationUpdate
+from backend.services.studio.rough_cut import RoughCutRequest
 
 router = APIRouter()
 
@@ -215,6 +217,108 @@ def analyze_again(project_id: str, db: Session = Depends(get_db)):
     return {"ok": True, "analysis_run_id": run_id}
 
 
+@router.post("/{project_id}/story-map")
+def start_story_map(project_id: str, db: Session = Depends(get_db)):
+    """Read the full transcript and store a quote-aligned story map. Returns while the job runs."""
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio import story_map
+
+    return s.call(story_map.start_story_map, project_id)
+
+
+@router.get("/{project_id}/story-map")
+def read_story_map(project_id: str, db: Session = Depends(get_db)):
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio import story_map
+
+    return s.call(story_map.get_story_map, project_id)
+
+
+@router.post("/{project_id}/rough-cut")
+def create_rough_cut(project_id: str, body: RoughCutRequest, db: Session = Depends(get_db)):
+    """Turn the saved story map into one multi-scene Studio draft."""
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.rough_cut import create_draft
+
+    return s.call(create_draft, project_id, body)
+
+
+@router.post("/{project_id}/narration")
+def start_narration(project_id: str, body: NarrationRequest, db: Session = Depends(get_db)):
+    """Write one narration script over the story map. Returns while the job runs."""
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.narration import start_narration as _start
+
+    return s.call(_start, project_id, body)
+
+
+@router.get("/{project_id}/narration")
+def read_narration(project_id: str, db: Session = Depends(get_db)):
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.narration import get_narration
+
+    return s.call(get_narration, project_id)
+
+
+@router.put("/{project_id}/narration")
+def edit_narration(project_id: str, body: NarrationUpdate, db: Session = Depends(get_db)):
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.narration import update_narration
+
+    return s.call(update_narration, project_id, body)
+
+
+@router.post("/{project_id}/narration/synthesize")
+def synthesize_narration(project_id: str, db: Session = Depends(get_db)):
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.narration import start_synthesize
+
+    return s.call(start_synthesize, project_id)
+
+
+@router.post("/{project_id}/narration/render")
+def render_narration(project_id: str, db: Session = Depends(get_db)):
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.narration import start_render
+
+    return s.call(start_render, project_id)
+
+
+@router.get("/{project_id}/narration/audio/{segment_id}")
+def narration_audio(project_id: str, segment_id: str, db: Session = Depends(get_db)):
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.narration import narration_audio as _audio
+
+    return FileResponse(s.call(_audio, project_id, segment_id), media_type="audio/mpeg")
+
+
+@router.get("/{project_id}/narration/video")
+def narration_video(project_id: str, db: Session = Depends(get_db)):
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.narration import narration_video as _video
+
+    return FileResponse(s.call(_video, project_id), media_type="video/mp4")
+
+
+@router.get("/{project_id}/narration/subtitles.srt")
+def narration_subtitles(project_id: str, db: Session = Depends(get_db)):
+    s = _studio()
+    s.project_or_404(project_id, db)
+    from backend.services.studio.narration import narration_srt
+
+    return FileResponse(s.call(narration_srt, project_id), media_type="application/x-subrip", filename="narration.srt")
+
+
 class RetryCommand(BaseModel):
     """The one retry command (#419): the backend validates the parent and creates the attempt."""
 
@@ -288,7 +392,7 @@ def retry_command(project_id: str, body: RetryCommand, db: Session = Depends(get
     if url is None:
         recovered = s.call(s.store.recover, project_id)
         confirmed_visual = not prefs.auto_start and (recovered.get("plan") or {}).get("confirmed_analysis") == "visual"
-        if not confirmed_visual and not attempts.by_key(recovered, body.idempotency_key):
+        if not confirmed_visual and not prefs.story_cut and not attempts.by_key(recovered, body.idempotency_key):
             from backend.services.studio import preflight
 
             video = s.jobs.source(project_id)

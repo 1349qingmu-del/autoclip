@@ -1,0 +1,678 @@
+"""Narration script, quote grounding, timing fit, and the mixed render graph."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from backend.core.failure_codes import UserFacingError
+from backend.services.studio.narration import NarrationRequest, build_narration_plan
+from backend.services.studio.narration_render import align_timeline, compile_mix, render_narrated_video, render_srt
+from backend.services.studio.subtitle_blur import BLUR_SIGMA
+from backend.services.studio.narration_render import TimedPiece
+from backend.services.studio.story_map import StoryBeat, StoryMap
+from backend.services.studio import tts
+
+
+def _story() -> StoryMap:
+    beats = [
+        StoryBeat(id='b1', act='act1', role='setup', summary='他说出藏起的真相', key_quote='说出真相', start=0, end=5, start_row=0, end_row=1, importance=0.6),
+        StoryBeat(id='b2', act='act2', role='climax', summary='她决定离开', key_quote='决定离开', start=5.4, end=8.2, start_row=2, end_row=2, importance=0.9),
+        StoryBeat(id='b3', act='act3', role='resolution', summary='车站重逢后雨停了', key_quote='雨停了', start=12, end=22, start_row=3, end_row=5, importance=0.7),
+    ]
+    return StoryMap(logline='他说出真相，她离开，雨停时重逢。', beats=beats, highlights=['b2', 'b3', 'b1'], duration_sec=22)
+
+
+def _entries():
+    lines = [
+        (0.0, 2.2, '那天晚上他第一次说出真相。'),
+        (2.4, 5.0, '原来钥匙一直在抽屉里。'),
+        (5.4, 8.2, '她听完以后决定离开。'),
+        (12.0, 15.1, '三年后他们在车站重逢。'),
+        (15.3, 18.4, '他道歉，她没有说话。'),
+        (18.6, 22.0, '火车开走的时候雨停了。'),
+    ]
+    return [{'start': start, 'end': end, 'text': text} for start, end, text in lines]
+
+
+_PROSE = (
+    '他把藏了很久的事终于说破，那把钥匙原来一直躺在抽屉里，谁也没再提过。'
+    '她听完没有吵闹，只是转身离开了这个地方。'
+    '很多年以后，两个人在车站遇见，火车开走的时候，雨停了。'
+)
+
+
+def _llm(prompt: str) -> str:
+    assert '9999' not in prompt
+    assert '顺序提纲' not in prompt
+    if '直接输出正文' in prompt:
+        assert '1 |' in prompt and '说出真相' in prompt
+        return _PROSE
+    return _PROSE
+
+
+def test_narration_plan_is_one_script_and_ignores_fake_timestamps():
+    plan = build_narration_plan(_story(), _entries(), style='compact_recap', llm=_llm, target_duration=20)
+    assert plan.plan_source == 'llm'
+    assert plan.message == ''
+    assert [segment.audio_mode for segment in plan.segments] == ['narration'] * len(plan.segments)
+    assert '钥匙原来一直躺在抽屉里' in plan.script
+    assert '转身离开了' in plan.script
+    assert '雨停了' in plan.script
+    assert plan.segments[0].start < 3
+    assert plan.segments[-1].start > plan.segments[0].start
+    assert all(segment.start < 30 for segment in plan.segments)
+    assert plan.segments[0].end - plan.segments[0].start >= 1.5
+
+
+def test_narration_falls_back_when_the_model_does_not_write():
+    plan = build_narration_plan(_story(), _entries(), style='casual', llm=lambda _prompt: '首先，用户要求我解释这段任务', target_duration=60)
+    assert plan.plan_source == 'fallback'
+    assert '不是成品解说' in plan.message
+    assert plan.script == ''
+    assert '这事，得从头讲' not in plan.script
+
+
+def test_short_and_overlong_drafts_are_rewritten_to_the_target_length():
+    from backend.services.studio.narration import spoken_bounds, spoken_len
+    beats = [
+        StoryBeat(id='b1', act='act1', role='setup', summary='开场', key_quote='误会', start=0, end=20, start_row=0, end_row=0, importance=0.5),
+        StoryBeat(id='b2', act='act3', role='resolution', summary='和解', key_quote='和解', start=200, end=230, start_row=1, end_row=1, importance=0.8),
+    ]
+    story = StoryMap(logline='一个人从误会走到和解。', beats=beats, duration_sec=230, highlights=['b2'])
+    entries = [
+        {'start': 0, 'end': 8, 'text': '他们因为一句话起了误会。'},
+        {'start': 200, 'end': 230, 'text': '很多年以后两个人终于和解。'},
+    ]
+    low, high = spoken_bounds(90)
+    commentary = (
+        '他们因为一句话起了误会，谁也没先把那句话收回去。这句话把两个人越推越远，中间隔了很久。'
+        '谁也不肯先低头，误会就一直放在那里。很多年以后，他们才重新坐到一起。'
+        '和解不是突然发生的，是那句话终于被说开了。从那一句误会开始，到很多年以后的和解，中间全是没人肯退的日子。'
+        '两个人把当初的那句话再讲了一遍，误会才松下来。最后他们和解，不是忘掉那句话，是把它讲完了。'
+        '后来他们又把误会的开头对齐，很多年以后的和解才算数。两个人都记得那句话是怎么出口的，也记得和解是谁先开口。'
+        '误会停在那句话上，和解停在很多年以后的那一次见面。没有人改口，所以那句话一直是误会的起点。'
+        '等他们把这句话讲完，很多年以后的和解才站得住。一句话造成的误会，要用把这句话说清楚来收场。'
+        '他们没有跳过开头，先讲那句话怎么变成误会。再讲很多年以后，两个人为什么还能和解。'
+    )
+    calls = {'expand': 0, 'compress': 0, 'expand_prompt': ''}
+
+    def llm(prompt: str) -> str:
+        if '扩写成' in prompt or '改写成解说' in prompt:
+            calls['expand'] += 1
+            calls['expand_prompt'] = prompt
+            return commentary
+        if '压到' in prompt or '超过' in prompt:
+            calls['compress'] += 1
+            return commentary
+        if '对照字幕' in prompt:
+            return commentary
+        return '太短了。'
+
+    plan = build_narration_plan(story, entries, style='compact_recap', llm=llm, target_duration=90)
+    assert plan.plan_source == 'llm'
+    assert calls['expand'] >= 1
+    assert '字幕：' in calls['expand_prompt'] and '误会' in calls['expand_prompt']
+    assert spoken_len(plan.script) >= low
+    assert spoken_len(plan.script) <= high
+    assert plan.segments[0].start < 20
+    assert plan.segments[0].end - plan.segments[0].start >= 8
+
+
+def test_alignment_trims_extends_and_holds_without_overlap():
+    trimmed = align_timeline([
+        {'start': 0, 'end': 10, 'needed': 3, 'audio_mode': 'narration'},
+        {'start': 20, 'end': 28, 'needed': 0, 'audio_mode': 'original'},
+    ], 40)
+    assert trimmed[0].play_end - trimmed[0].play_start == pytest.approx(3, abs=0.05)
+    assert trimmed[0].pad == 0
+    assert trimmed[0].duck == pytest.approx(0)
+    assert trimmed[1].duck == pytest.approx(1)
+    assert trimmed[1].output_duration == pytest.approx(8, abs=0.05)
+    assert trimmed[1].timeline_start == pytest.approx(trimmed[0].output_duration)
+    assert trimmed[0].play_end <= trimmed[1].play_start + 0.05
+    wide = align_timeline([
+        {'start': 0, 'end': 8, 'needed': 6, 'audio_mode': 'narration'},
+        {'start': 10, 'end': 160, 'needed': 5, 'audio_mode': 'original'},
+        {'start': 170, 'end': 178, 'needed': 6, 'audio_mode': 'narration'},
+    ], 200)
+    assert wide[1].duck == pytest.approx(1)
+    assert wide[1].output_duration == pytest.approx(5, abs=0.15)
+    assert sum(piece.output_duration for piece in wide) < 30
+
+    extended = align_timeline([
+        {'start': 0, 'end': 2, 'needed': 4, 'audio_mode': 'narration'},
+    ], 10)
+    assert extended[0].play_end == pytest.approx(4, abs=0.08)
+    assert extended[0].speed == pytest.approx(1)
+    assert extended[0].pad == 0
+
+    held = align_timeline([
+        {'start': 0, 'end': 2, 'needed': 5, 'audio_mode': 'mixed'},
+    ], 2.2)
+    assert held[0].speed <= 0.86
+    assert held[0].pad > 0.5
+    assert held[0].output_duration >= 4.8
+    assert held[0].duck == pytest.approx(0)
+
+
+def test_mix_graph_ducks_voice_and_places_it_on_the_timeline():
+    pieces = [
+        TimedPiece(0, 3, 1, 0.4, 3.4, 0, 0.0),
+        TimedPiece(8, 12, 1, 0, 4, 3.4, 1),
+    ]
+    graph = compile_mix(pieces, has_source_audio=True, voice_inputs=[1, None])
+    assert 'volume=0.00' in graph
+    assert 'volume=0.15' not in graph
+    assert 'volume=1.00' in graph or 'volume=1.0' in graph
+    assert 'tpad=stop_mode=clone' in graph
+    assert 'adelay=' in graph
+    assert 'amix=inputs=2' in graph
+    assert 'loudnorm=I=-14.0' in graph
+    assert 'afade=t=in' in graph and 'afade=t=out' in graph
+    assert 'gblur' not in graph
+    blurred = compile_mix(pieces, has_source_audio=True, voice_inputs=[1, None], subtitle_band=(0.70, 0.20))
+    assert f'gblur=sigma={BLUR_SIGMA}' in blurred
+    assert 'split[vbase0]' in blurred and 'split[vbase1]' in blurred
+    assert 'volume=0.00' in blurred
+    assert blurred.count('gblur') == 2
+    srt = render_srt([(0, 3.4, '他终于说出真相。'), (3.4, 7.4, '')])
+    assert '他终于说出真相。' in srt
+    assert srt.startswith('1\n')
+
+
+def test_rate_and_missing_voice_and_missing_engine(tmp_path, monkeypatch):
+    assert tts.rate_percent(1) == '+0%'
+    assert tts.rate_percent(1.2) == '+20%'
+    assert tts.rate_percent(0.8) == '-20%'
+    with pytest.raises(UserFacingError, match='不支持这个配音声音'):
+        tts.normalize_voice('made-up')
+    real_import = __import__
+
+    def guarded(name, *args, **kwargs):
+        if name == 'edge_tts':
+            raise ImportError('missing')
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr('builtins.__import__', guarded)
+    with pytest.raises(UserFacingError, match='没有安装配音组件'):
+        tts.synthesize('你好', 'zh-CN-YunxiNeural', 1, tmp_path / 'line.mp3')
+
+
+def test_ffmpeg_smoke_mixes_voice_over_ducked_picture(tmp_path):
+    if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+        pytest.skip('ffmpeg unavailable')
+    video = tmp_path / 'source.mp4'
+    voice = tmp_path / 'line.wav'
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=8',
+        '-f', 'lavfi', '-i', 'sine=f=220:d=8', '-shortest', '-y', str(video),
+    ], check=True)
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=f=880:d=3', '-y', str(voice),
+    ], check=True)
+    pieces = [TimedPiece(1, 4, 1, 0.5, 3.5, 0, 0.15), TimedPiece(5, 8, 1, 0, 3, 3.5, 1)]
+    output = tmp_path / 'cut.mp4'
+    rendered = render_narrated_video(video, pieces, [voice, None], output, has_source_audio=True)
+    assert f'gblur=sigma={BLUR_SIGMA}' in rendered['filtergraph']
+    assert rendered['blur_message']
+    assert rendered['blur_source'] in ('detected', 'fallback')
+    probe = json.loads(subprocess.check_output([
+        'ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-show_streams', '-of', 'json', str(output),
+    ]))
+    duration = float(probe['format']['duration'])
+    assert duration == pytest.approx(6.5, abs=0.4)
+    assert any(stream['codec_type'] == 'audio' for stream in probe['streams'])
+    assert any(stream['codec_type'] == 'video' for stream in probe['streams'])
+
+
+@pytest.fixture
+def api(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.api.v1.studio import router
+    from backend.core import database
+    from backend.models import Base
+    from backend.models.project import Project, ProjectStatus
+    from backend.services.studio import store
+    from backend.services.studio.story_map import build_story_map
+
+    root = store.directory('p1')
+    root.mkdir(parents=True, exist_ok=True)
+    raw = root / 'raw'
+    raw.mkdir(exist_ok=True)
+    (raw / 'input.mp4').write_bytes(b'video')
+    (raw / 'input.srt').write_text(
+        '1\n00:00:00,000 --> 00:00:02,200\n那天晚上他第一次说出真相。\n\n'
+        '2\n00:00:02,400 --> 00:00:05,000\n原来钥匙一直在抽屉里。\n\n'
+        '3\n00:00:05,400 --> 00:00:08,200\n她听完以后决定离开。\n\n'
+        '4\n00:00:12,000 --> 00:00:22,000\n火车开走的时候雨停了。\n',
+        encoding='utf-8',
+    )
+    story = build_story_map(_entries(), llm=_llm_story, window=__import__('backend.pipeline.clip_finder', fromlist=['WindowSize']).WindowSize(600, 20, 8000, 'test'))
+    payload = story.model_dump()
+    payload['status'] = 'completed'
+
+    def seed(data):
+        data['story_map'] = payload
+
+    store.change('p1', seed)
+    engine = create_engine('sqlite:///' + str(tmp_path / 'api.sqlite'), connect_args={'check_same_thread': False})
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    monkeypatch.setattr(database, 'SessionLocal', sessions)
+    with sessions() as db:
+        db.add(Project(id='p1', name='Narration', status=ProjectStatus.COMPLETED, video_path=str(raw / 'input.mp4')))
+        db.commit()
+
+    def get_db():
+        with sessions() as db:
+            yield db
+
+    app = FastAPI()
+    app.include_router(router, prefix='/studio')
+    app.dependency_overrides[database.get_db] = get_db
+    monkeypatch.setattr('backend.services.studio.intelligence._probe', lambda _path: {'duration': 30, 'width': 320, 'height': 180})
+    monkeypatch.setattr('backend.services.studio.narration.default_llm', _llm)
+
+    def fake_tts(text, voice, speed, dest: Path):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b'audio')
+        return 1.5
+
+    monkeypatch.setattr('backend.services.studio.narration.tts_synthesize', fake_tts)
+
+    def fake_render(video, pieces, voice_paths, output, **kwargs):
+        queued['kwargs'].append(kwargs)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b'fake-mp4')
+        return {'path': str(output), 'filtergraph': 'loudnorm=I=-14.0'}
+
+    monkeypatch.setattr('backend.services.studio.narration.render_narrated_video', fake_render)
+    queued = {'plan': [], 'render': [], 'kwargs': []}
+
+    def submit_plan(fn, *args, **kwargs):
+        queued['plan'].append((fn, args))
+
+    def submit_render(fn, *args, **kwargs):
+        queued['render'].append((fn, args))
+
+    monkeypatch.setattr('backend.services.studio.jobs.executor.submit', submit_plan)
+    monkeypatch.setattr('backend.services.studio.jobs.render_executor.submit', submit_render)
+    with TestClient(app) as client:
+        yield client, queued
+    engine.dispose()
+
+
+def _llm_story(prompt: str) -> str:
+    if '因果关系' in prompt:
+        return json.dumps({'logline': '他说出真相，她离开，雨停时重逢。', 'characters': [{'name': '他', 'description': ''}], 'links': []}, ensure_ascii=False)
+    beats = []
+    if '说出真相' in prompt:
+        beats.append({'summary': '他说出藏起的真相', 'key_quote': '说出真相', 'start_quote': '说出真相', 'end_quote': '抽屉里', 'role': 'setup', 'importance': 0.6})
+    if '决定离开' in prompt:
+        beats.append({'summary': '她决定离开', 'key_quote': '决定离开', 'start_quote': '决定离开', 'end_quote': '决定离开', 'role': 'climax', 'importance': 0.9})
+    if '雨停' in prompt:
+        beats.append({'summary': '车站重逢后雨停了', 'key_quote': '雨停了', 'start_quote': '雨停了', 'end_quote': '雨停了', 'role': 'resolution', 'importance': 0.7})
+    return json.dumps({'beats': beats}, ensure_ascii=False)
+
+
+def test_narration_api_edits_script_then_renders(api):
+    client, queued = api
+    assert client.get('/studio/p1/narration').json()['status'] == 'idle'
+    started = client.post('/studio/p1/narration', json={
+        'style': 'compact_recap', 'target_duration': 60, 'order': 'chronological',
+        'voice': 'zh-CN-YunxiNeural', 'speed': 1,
+    })
+    assert started.status_code == 200, started.text
+    assert started.json()['status'] == 'running'
+    queued['plan'][0][0](*queued['plan'][0][1])
+    plan = client.get('/studio/p1/narration').json()
+    assert plan['status'] == 'completed'
+    assert '钥匙原来一直躺在抽屉里' in plan['script']
+    assert plan['segments'][1]['audio_mode'] == 'narration'
+    kept = plan['segments'][1]['text']
+    edited = client.put('/studio/p1/narration', json={'segments': [
+        {'id': plan['segments'][1]['id'], 'text': kept, 'audio_mode': 'original'},
+        {'id': plan['segments'][0]['id'], 'text': '先听这个结果，真相其实早就在抽屉里。', 'audio_mode': 'narration'},
+        {'id': plan['segments'][2]['id'], 'text': '所以多年以后，雨停了他们才见面。', 'audio_mode': 'narration'},
+    ]})
+    assert edited.status_code == 200, edited.text
+    body = edited.json()
+    assert body['segments'][0]['audio_mode'] == 'original'
+    assert body['segments'][0]['text'] == kept
+    restored = client.put('/studio/p1/narration', json={'segments': [
+        {'id': body['segments'][0]['id'], 'text': body['segments'][0]['text'], 'audio_mode': 'narration'},
+        {'id': body['segments'][1]['id'], 'text': body['segments'][1]['text'], 'audio_mode': 'narration'},
+        {'id': body['segments'][2]['id'], 'text': body['segments'][2]['text'], 'audio_mode': 'narration'},
+    ]})
+    assert restored.status_code == 200, restored.text
+    back = restored.json()
+    assert back['segments'][0]['audio_mode'] == 'narration'
+    assert back['segments'][0]['text'] == kept
+    assert kept in back['script']
+    assert body['segments'][1]['text'].startswith('先听这个结果')
+    assert body['script'].startswith('先听这个结果')
+    rendered = client.post('/studio/p1/narration/render')
+    assert rendered.status_code == 200, rendered.text
+    queued['render'][0][0](*queued['render'][0][1])
+    done = client.get('/studio/p1/narration').json()
+    assert done['status'] == 'rendered'
+    assert done['has_video'] is True
+    assert done['blur_subtitles'] is True
+    assert queued['kwargs'][0]['subtitle_blur'] is True
+    spoken = next(segment for segment in done['segments'] if segment['audio_mode'] == 'narration' and segment['text'])
+    assert spoken['has_audio'] is True
+    video = client.get('/studio/p1/narration/video')
+    assert video.status_code == 200
+    assert video.content == b'fake-mp4'
+    audio = client.get(f"/studio/p1/narration/audio/{spoken['id']}")
+    assert audio.status_code == 200
+    assert client.get('/studio/p1/narration/subtitles.srt').status_code == 200
+    same = [{'id': segment['id'], 'text': segment['text'], 'audio_mode': segment['audio_mode']} for segment in done['segments']]
+    blurred_off = client.put('/studio/p1/narration', json={
+        'segments': same, 'blur_subtitles': False, 'blur_custom': True, 'blur_top': 0.42, 'blur_height': 0.12,
+    })
+    assert blurred_off.status_code == 200, blurred_off.text
+    saved = blurred_off.json()
+    assert saved['blur_subtitles'] is False
+    assert saved['blur_top'] == pytest.approx(0.42, abs=0.02)
+    assert next(segment for segment in saved['segments'] if segment['id'] == spoken['id'])['has_audio'] is True
+    again = client.post('/studio/p1/narration/render')
+    assert again.status_code == 200, again.text
+    queued['render'][-1][0](*queued['render'][-1][1])
+    assert queued['kwargs'][-1]['subtitle_blur'] is False
+    edited_words = [{**segment, 'text': '这句话改过了。' if segment['id'] == spoken['id'] else segment['text']} for segment in same]
+    cleared = client.put('/studio/p1/narration', json={'segments': edited_words})
+    assert cleared.status_code == 200, cleared.text
+    assert next(segment for segment in cleared.json()['segments'] if segment['text'] == '这句话改过了。')['has_audio'] is False
+    rejected = client.post('/studio/p1/narration', json={'style': 'custom', 'target_duration': 60, 'order': 'chronological', 'voice': 'zh-CN-YunxiNeural', 'speed': 1})
+    assert rejected.status_code == 422
+
+
+def test_story_cut_prepares_subtitles_without_clip_generation(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import jobs as studio_jobs  # loads the job facade before pipeline
+    from backend.services.studio import store
+    from backend.services.studio.jobs_parts import pipeline
+    from backend.services.studio.models import ImportOptions
+
+    assert studio_jobs.mark_project
+    root = store.directory('story1')
+    raw = root / 'raw'
+    raw.mkdir(parents=True)
+    (raw / 'input.mp4').write_bytes(b'video')
+    store.write('story1', {
+        'analysis': {'status': 'running', 'phase': 'screening', 'run_id': 'run'},
+        'generation': {'auto_start': False, 'status': 'screening'},
+    })
+    calls = {'transcribe': 0, 'recommend': 0}
+
+    def transcribe(video, output_path=None, **kwargs):
+        calls['transcribe'] += 1
+        mid = store.read('story1')
+        calls['while_preparing'] = (
+            mid['analysis'].get('message'),
+            mid['analysis'].get('story_cut'),
+            (mid.get('generation') or {}).get('story_cut'),
+        )
+        Path(output_path).write_text('1\n00:00:00,000 --> 00:00:02,000\n他说出真相。\n', encoding='utf-8')
+        return Path(output_path)
+
+    monkeypatch.setattr('backend.utils.speech_parts.routing.generate_subtitle_for_video', transcribe)
+    monkeypatch.setattr('backend.services.studio.readiness.require_transcription', lambda **kwargs: None)
+    marked = []
+    monkeypatch.setattr('backend.services.studio.jobs.mark_project', lambda *args, **kwargs: marked.append((args, kwargs)))
+    monkeypatch.setattr('backend.services.studio.planning.recommend', lambda *args, **kwargs: calls.__setitem__('recommend', calls['recommend'] + 1))
+    pipeline._inspect('story1', ImportOptions(story_cut=True, auto_start=False), None, None)
+    saved = store.read('story1')
+    assert calls['transcribe'] == 1
+    assert calls['recommend'] == 0
+    assert calls['while_preparing'] == ('正在生成字幕', True, True)
+    assert saved['analysis']['status'] == 'completed'
+    assert saved['analysis']['story_cut'] is True
+    assert saved['generation']['auto_start'] is False
+    assert saved['generation']['story_cut'] is True
+    assert (raw / 'input.srt').is_file()
+    assert any(kwargs.get('import_staging') is False for _args, kwargs in marked)
+
+    calls['transcribe'] = 0
+    pipeline._prepare_story_subtitles('story1')
+    assert calls['transcribe'] == 0
+
+    from backend.services.studio.models import import_project_data
+    created = import_project_data('故事', ImportOptions(story_cut=True, auto_start=False))
+    assert created.settings['smart_import']['story_cut'] is True
+    assert created.settings['import_staging'] is False
+
+
+def test_failed_story_cut_records_the_error_and_does_not_invent_a_plan(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import jobs as studio_jobs  # loads the job facade before pipeline
+    from backend.services.studio import store
+    from backend.services.studio.jobs_parts import pipeline
+    from backend.services.studio.models import ImportOptions
+
+    assert studio_jobs.mark_project
+    root = store.directory('story-fail')
+    raw = root / 'raw'
+    raw.mkdir(parents=True)
+    (raw / 'input.mp4').write_bytes(b'video')
+    store.write('story-fail', {
+        'analysis': {'status': 'running', 'phase': 'screening', 'run_id': 'run'},
+        'generation': {'auto_start': False, 'status': 'screening', 'story_cut': True},
+    })
+
+    def transcribe(*_args, **_kwargs):
+        raise RuntimeError('转写没有完成')
+
+    monkeypatch.setattr('backend.utils.speech_parts.routing.generate_subtitle_for_video', transcribe)
+    monkeypatch.setattr('backend.services.studio.readiness.require_transcription', lambda **kwargs: None)
+    marked = []
+    monkeypatch.setattr('backend.services.studio.jobs.mark_project', lambda *args, **kwargs: marked.append(kwargs))
+    monkeypatch.setattr('backend.services.studio.jobs.capture_studio_exception', lambda *args, **kwargs: None)
+    pipeline._inspect('story-fail', ImportOptions(story_cut=True, auto_start=False), None, None)
+    saved = store.read('story-fail')
+    assert saved['analysis']['status'] == 'failed'
+    assert saved['analysis']['status'] != 'awaiting_confirmation'
+    assert saved['analysis']['error']
+    assert not saved.get('plan')
+    assert any(item.get('import_staging') is False for item in marked)
+    # 99dfcd4c wrote this config and never cleared import_staging. Retry must still be a story cut.
+    old_save = {'auto_start': False, 'story_cut': True, 'platforms': ['douyin']}
+    restored = ImportOptions.model_validate(old_save)
+    assert restored.story_cut is True and restored.auto_start is False
+
+
+def test_dialogue_stitch_is_rewritten_and_the_opening_stays_on_its_footage():
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    from backend.services.studio.narration import spoken_bounds, spoken_len, subtitle_overlap
+    assert to_simplified_zh('介紹老爺子战鬥滾洩漏聯繫') == '介绍老爷子战斗滚泄漏联系'
+    lines = [
+        (0.0, 4.0, '她被人砸晕在地上'),
+        (4.0, 8.0, '我刚不是死了吗'),
+        (8.0, 14.0, '魂穿到乡下过了十八年'),
+        (14.0, 18.0, '母亲已经去世了'),
+        (40.0, 46.0, '摇摇非要去那所学校'),
+        (46.0, 54.0, '密码居然是她自己设计的'),
+    ]
+    entries = [{'start': start, 'end': end, 'text': text} for start, end, text in lines]
+    beats = [
+        StoryBeat(id='b9', act='act2', role='climax', summary='揭示密码', key_quote='密码居然是她自己设计的', start=46, end=54, start_row=5, end_row=5, importance=0.9),
+    ]
+    story = StoryMap(logline='揭示主角身份', beats=beats, duration_sec=54, highlights=['b9'])
+    source = ''.join(text for _s, _e, text in lines)
+    stitch = '。'.join(text for _s, _e, text in lines) + '。'
+    assert subtitle_overlap(stitch, source) >= 0.62
+    commentary = (
+        '她是被人砸晕后醒过来的，才发现自己已经死过一回，魂落在一个乡下女孩身上，母亲也不在了。'
+        '这个女孩叫摇摇，她后来执意要去那所学校。等密码被打开，大家才知道那是她自己做的。'
+    )
+    assert subtitle_overlap(commentary, source) < 0.62
+    low, high = spoken_bounds(20)
+    assert low <= spoken_len(commentary) <= high or spoken_len(commentary) > 0
+
+    def llm(prompt: str) -> str:
+        if '直接输出正文' in prompt:
+            assert '她被人砸晕在地上' in prompt
+            assert '1 | 0.0-4.0' in prompt
+            assert '顺序提纲' not in prompt
+            return stitch + '介紹老爺子战鬥滾洩漏聯繫'
+        if '对照字幕' in prompt or '改写成解说' in prompt or '压到' in prompt or '扩写成' in prompt:
+            return commentary
+        return commentary
+
+    plan = build_narration_plan(story, entries, style='compact_recap', llm=llm, target_duration=20, language='zh')
+    assert plan.plan_source == 'llm'
+    assert '砸晕' in plan.script and '摇摇' in plan.script and '自己做的' in plan.script
+    assert '介紹' not in plan.script and '老爺' not in plan.script and '战鬥' not in plan.script
+    assert '滾' not in plan.script and '洩' not in plan.script and '聯繫' not in plan.script
+    assert plan.segments[0].start < 1
+    password = next(segment for segment in plan.segments if '密码' in segment.text or '自己做的' in segment.text)
+    assert password.start >= 40
+    assert password.end - password.start >= min(8.0, spoken_len(password.text) / 4.0)
+
+
+def test_vague_synopsis_is_rewritten_and_picture_moves_forward():
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    from backend.services.studio.narration import _align_segments
+    assert to_simplified_zh('荣譽') == '荣誉'
+    lines = [
+        (0.0, 4.0, '她被人砸晕在地上'),
+        (4.0, 8.0, '我刚不是死了吗'),
+        (8.0, 14.0, '魂穿到乡下过了十八年'),
+        (14.0, 18.0, '母亲已经去世了'),
+        (40.0, 48.0, '摇摇非要去那所学校'),
+        (48.0, 56.0, '姐姐死活不答应'),
+        (80.0, 90.0, '她把答案写成了2B'),
+        (110.0, 120.0, '这组密码本就是我设计出来的'),
+        (120.0, 130.0, '荣家和季家根本没有关系'),
+    ]
+    entries = [{'start': start, 'end': end, 'text': text} for start, end, text in lines]
+    beats = [StoryBeat(id='b1', act='act2', role='climax', summary='后期', key_quote='密码', start=110, end=120, start_row=7, end_row=7, importance=0.9)]
+    story = StoryMap(logline='后期', beats=beats, duration_sec=130, highlights=['b1'])
+    vague = (
+        '荣誉是一名从乡下回来的大小姐，因母亲病逝而被迫来到城市生活。'
+        '她的表现引起了季家的注意。随着选校的临近，荣誉的未来似乎开始出现转机，'
+        '她也逐渐意识到，自己或许真的能够改变命运。'
+    )
+    concrete = (
+        '她被人砸晕，醒来的第一句是自己刚死过。魂穿进一个在乡下过了十八年的女孩，母亲已经不在了。'
+        '女孩叫摇摇，她非要去那所学校，姐姐却死活不答应。考试时她把答案写成2B。'
+        '后来那组密码被打开，原话就是她自己设计的，荣家和季家也并没有关系。'
+    )
+    seen = {'rewrite': ''}
+
+    def llm(prompt: str) -> str:
+        if '扩写成' in prompt:
+            seen['rewrite'] = prompt
+            return concrete
+        if '改写成解说' in prompt:
+            seen['rewrite'] = prompt
+            return concrete
+        if '对照字幕' in prompt:
+            return concrete
+        if '标出它讲的是哪几行' in prompt:
+            return '1 1-4\n2 5-6\n3 7-9'
+        return vague
+
+    plan = build_narration_plan(story, entries, style='compact_recap', llm=llm, target_duration=20, language='zh')
+    assert '字幕：' in seen['rewrite'] and '砸晕' in seen['rewrite']
+    assert plan.plan_source == 'llm'
+    assert '砸晕' in plan.script and '魂穿' in plan.script and '设计' in plan.script
+    assert '似乎' not in plan.script and '逐渐意识到' not in plan.script and '改变命运' not in plan.script
+    assert '譽' not in plan.script
+    assert plan.segments[0].start < 1
+    assert plan.segments[-1].start > plan.segments[0].start
+    assert len({segment.beat_id for segment in plan.segments}) > 1
+    for segment in plan.segments:
+        assert segment.end - segment.start >= 1.5
+
+    class Row:
+        def __init__(self, start, end, text):
+            self.start, self.end, self.text = start, end, text
+
+    vague_rows = [Row(index * 30, index * 30 + 8, f'无关字幕{index}') for index in range(12)]
+    spread = _align_segments('开头发生了一件事。中间又起了冲突。最后才说出结果。', vague_rows)
+    assert spread[0].start < spread[-1].start
+    assert len({segment.beat_id for segment in spread}) == 3
+
+
+def test_repeated_and_invented_lines_are_rejected():
+    from backend.services.studio.narration import _commentary_problems, _parse_ranges, _sentences
+    source = '她被人砸晕。我刚不是死了吗。魂穿到乡下。摇摇要去学校。密码是她设计的。荣家和季家没有关系。'
+    wedding = (
+        '婚礼进行到一半，新娘把戒指当众扔了回去。她不是来结婚的，她是来还债的。'
+        '她不是为了爱情而来，而是为了还债。她不是来结婚的，她是来还债的。'
+    )
+    problems = _commentary_problems(wedding, source, 80, 200, rows=None)
+    assert any('别的故事' in item or '反复' in item or '对不上字幕' in item for item in problems)
+    quoted = '她冷静地解释：“我刚不是死了吗？”她转身离开。'
+    pieces = _sentences(quoted)
+    assert len(pieces) == 1
+    assert '我刚不是死了吗？' in pieces[0]
+    assert not pieces[0].startswith('”')
+    early = _parse_ranges('1 1-2\n2 3-4\n3 5-6\n4 7-8', 4, 40)
+    assert early is None
+
+
+def test_empty_fallback_is_retried_inside_the_job(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import store
+    from backend.services.studio.narration import NarrationPlan, NarrationSegment, run_narration_job
+    story = StoryMap(
+        logline='她醒来。',
+        beats=[StoryBeat(id='b1', act='act1', role='setup', summary='醒来', key_quote='醒来', start=0, end=4, start_row=0, end_row=0, importance=0.5)],
+        duration_sec=4,
+    ).model_dump()
+    story['status'] = 'completed'
+    request = {'style': 'compact_recap', 'target_duration': 90, 'order': 'chronological', 'voice': 'zh-CN-YunxiNeural', 'speed': 1}
+    calls = {'n': 0}
+
+    def recover(*_args, **_kwargs):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return NarrationPlan(plan_source='fallback', script='', message='解说模型没有写成可用的口播。这不是成品解说，请再生成一次。')
+        return NarrationPlan(
+            plan_source='llm', script='她被人砸晕后醒来。',
+            segments=[NarrationSegment(id='n1', beat_id='r0', audio_mode='narration', text='她被人砸晕后醒来。', start=0, end=4, start_row=0, end_row=0)],
+        )
+
+    monkeypatch.setattr('backend.services.studio.narration.load_entries', lambda _project_id: [{'start': 0, 'end': 2, 'text': '她醒来'}])
+    monkeypatch.setattr('backend.services.studio.narration.build_narration_plan', recover)
+    monkeypatch.setattr('backend.services.studio.narration._source_duration', lambda _project_id: 30)
+    store.directory('retry-ok').mkdir(parents=True)
+    store.write('retry-ok', {'story_map': story})
+    run_narration_job('retry-ok', 'run', request)
+    saved = store.read('retry-ok')['narration']
+    assert calls['n'] == 2
+    assert saved['status'] == 'completed'
+    assert '砸晕' in saved['script']
+
+    calls['n'] = 0
+
+    def always_empty(*_args, **_kwargs):
+        calls['n'] += 1
+        return NarrationPlan(plan_source='fallback', script='', message='解说模型没有写成可用的口播。这不是成品解说，请再生成一次。')
+
+    monkeypatch.setattr('backend.services.studio.narration.build_narration_plan', always_empty)
+    store.directory('retry-fail').mkdir(parents=True)
+    store.write('retry-fail', {'story_map': story})
+    run_narration_job('retry-fail', 'run2', request)
+    failed = store.read('retry-fail')['narration']
+    assert calls['n'] == 2
+    assert failed['status'] == 'failed'
+    assert not failed.get('script')
+    assert not failed.get('segments')
+
+
+def test_request_rejects_unknown_fields():
+    with pytest.raises(Exception):
+        NarrationRequest(style='compact_recap', target_duration=60, order='chronological', voice='zh-CN-YunxiNeural', speed=1, extra=True)

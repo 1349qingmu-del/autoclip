@@ -34,7 +34,88 @@ export interface AutoFrameResult { window_fraction: number; scenes: { id: string
 export type FrameMode = 'crop' | 'fit'
 /** One shot of a scene: from `start` (seconds into the scene) until the next point. `fit` shows the whole frame. `ease` is how long the pan into this crop takes; 0 is a cut. */
 export interface CropPoint { start: number; crop_x: number; mode?: FrameMode; ease?: number }
-export interface Scene { framing_source?: 'auto' | 'manual' | null; framing_adjusted?: boolean; role?: 'main' | 'hook' | null; id: string; label: string; start: number; end: number; evidence: string; crop_x?: number | null; crop_track?: CropPoint[] | null }
+export type SceneRole = 'main' | 'hook' | 'intro' | 'body' | 'climax' | 'outro'
+export interface Scene { framing_source?: 'auto' | 'manual' | null; framing_adjusted?: boolean; role?: SceneRole | null; id: string; label: string; start: number; end: number; evidence: string; crop_x?: number | null; crop_track?: CropPoint[] | null }
+export type StoryBeatRole = 'hook' | 'setup' | 'rising' | 'turn' | 'climax' | 'falling' | 'resolution' | 'aside'
+export interface StoryCharacter { name: string; description?: string }
+export interface StoryBeat {
+  id: string
+  act: 'act1' | 'act2' | 'act3'
+  role: StoryBeatRole
+  summary: string
+  key_quote: string
+  start: number
+  end: number
+  start_row?: number
+  end_row?: number
+  cause_of: string[]
+  caused_by: string[]
+  importance: number
+  highlights?: string[]
+}
+export interface StoryMap {
+  version: 1
+  status: 'idle' | 'running' | 'completed' | 'failed'
+  run_id?: string
+  source?: 'llm' | 'transcript' | ''
+  logline: string
+  characters: StoryCharacter[]
+  beats: StoryBeat[]
+  highlights: string[]
+  language?: string
+  genre?: string
+  duration_sec?: number
+  error?: string
+  updated_at?: string
+}
+export type RoughCutOrder = 'chronological' | 'cold_open' | 'custom'
+export type NarrationStyle = 'suspense' | 'compact_recap' | 'casual' | 'deep_analysis' | 'custom'
+export type NarrationAudioMode = 'narration' | 'original' | 'mixed'
+export interface NarrationSegment {
+  id: string
+  beat_id: string
+  audio_mode: NarrationAudioMode
+  text: string
+  quote: string
+  start: number
+  end: number
+  play_start: number
+  play_end: number
+  timeline_start: number
+  timeline_end: number
+  output_duration: number
+  audio_duration: number
+  has_audio?: boolean
+  speed?: number
+  pad?: number
+}
+export interface NarrationPlan {
+  version: 1
+  status: 'idle' | 'running' | 'completed' | 'synthesizing' | 'ready' | 'rendering' | 'rendered' | 'failed'
+  style: NarrationStyle
+  style_prompt: string
+  target_duration: number
+  order: RoughCutOrder
+  voice: string
+  speed: number
+  title: string
+  script: string
+  segments: NarrationSegment[]
+  has_video?: boolean
+  has_srt?: boolean
+  draft_id?: string
+  error?: string
+  progress?: number
+  message?: string
+  blur_subtitles?: boolean
+  blur_custom?: boolean
+  blur_top?: number | null
+  blur_height?: number | null
+  blur_applied_top?: number
+  blur_applied_height?: number
+  blur_source?: '' | 'detected' | 'fallback' | 'manual' | 'off'
+  blur_message?: string
+}
 /** Index of the track point covering `time` (absolute seconds), or -1 without a track. */
 export function shotIndexAt(scene: Scene | undefined, time: number): number {
   const track = scene?.crop_track || []
@@ -174,7 +255,7 @@ export interface OutputVariant {
 export interface PostCopy { title: string; description: string; tags: string[]; language?: AudienceLanguage | null }
 export interface GenerationState {
   requested_platforms: string[]; branding: { outro_enabled: boolean; outro_version: string }
-  auto_start: boolean; status: 'screening' | 'awaiting_confirmation' | 'production' | 'rendering' | 'completed' | 'partial' | 'failed'; not_redone_failed_count?: number; attempt_id?: string
+  auto_start: boolean; story_cut?: boolean; status: 'screening' | 'awaiting_confirmation' | 'production' | 'rendering' | 'completed' | 'partial' | 'failed'; not_redone_failed_count?: number; attempt_id?: string
   /** Runtime attribution; present after the LLM call starts (ETA history). */
   provider?: string
   created_at: string; skipped?: { strategy_id: string; reason: string }[]; error?: string; error_code?: string; completed_variant_count?: number
@@ -203,7 +284,9 @@ export interface Workspace {
   attempts?: AttemptReceipt[]
   /** Live pipeline resume hint from workspace(); FailureActions retry copy. */
   resume_point?: { point: string; label: string } | null
-  analysis: null | { run_id?: string; status: 'running' | 'awaiting_confirmation' | 'completed' | 'failed'; phase?: 'screening' | 'production' | 'rendering'; message?: string; percent?: number; progress_percent?: number; progress_stage?: string; progress_approximate?: boolean; progress_since?: number; progress_message?: string; created_at?: string; error?: string; error_code?: string; upstream_error_type?: string; failure_stage?: string; billable_calls_before_failure?: number; quota_precheck?: 'skipped' | 'ok' | 'exhausted' | 'unavailable'; provider?: string; coverage?: { duration?:number; note?: string; sample_interval?: number }; outcome?: 'completed' | 'partial' | 'failed' }
+  analysis: null | { run_id?: string; status: 'running' | 'awaiting_confirmation' | 'completed' | 'failed'; phase?: 'screening' | 'production' | 'rendering'; story_cut?: boolean; message?: string; percent?: number; progress_percent?: number; progress_stage?: string; progress_approximate?: boolean; progress_since?: number; progress_message?: string; created_at?: string; error?: string; error_code?: string; upstream_error_type?: string; failure_stage?: string; billable_calls_before_failure?: number; quota_precheck?: 'skipped' | 'ok' | 'exhausted' | 'unavailable'; provider?: string; coverage?: { duration?:number; note?: string; sample_interval?: number }; outcome?: 'completed' | 'partial' | 'failed' }
+  story_map?: StoryMap | null
+  narration?: NarrationPlan | null
 }
 export const languages = [{ value: 'source', label: '原语言' }, { value: 'zh', label: '简体中文' }, { value: 'en', label: 'English' }, { value: 'ja', label: '日本語' }, { value: 'fa', label: 'فارسی' }] as const
 export const emptyWorkspace: Workspace = { drafts: [], events: [], jobs: [], analysis: null }

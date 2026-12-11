@@ -728,6 +728,58 @@ def test_937_faster_whisper_passes_simplified_initial_prompt_for_zh(tmp_path, mo
     assert 'initial_prompt' not in recorded_calls[-1]
 
 
+def test_937_chinese_whisper_output_is_simplified_even_when_the_model_emits_traditional(tmp_path, monkeypatch):
+    import sys
+    import types
+    from backend.services import whisper_runtime
+
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    monkeypatch.setenv('AUTOCLIP_WHISPER_IN_PROCESS', '1')
+    monkeypatch.setattr(whisper_runtime, 'is_installed', lambda: True)
+    monkeypatch.setattr(whisper_runtime, 'ensure_on_path', lambda: None)
+    monkeypatch.setattr(whisper_runtime, 'get_models_dir', lambda: tmp_path / 'models')
+
+    class FakeModel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, audio, **kwargs):
+            seg = SimpleNamespace(start=0.0, end=1.5, text='為我們揭示密碼，搖搖說這是她設計的', words=[
+                SimpleNamespace(word='為', start=0.0, end=0.2),
+            ])
+            detected = kwargs.get('language') or 'zh'
+            return iter([seg]), SimpleNamespace(language=detected, duration=1.5)
+
+    fake_mod = types.ModuleType('faster_whisper')
+    fake_mod.WhisperModel = FakeModel
+    monkeypatch.setitem(sys.modules, 'faster_whisper', fake_mod)
+    from backend.services import whisper_model_manager
+    mgr = SimpleNamespace(model_configs={}, get_local_model_path=lambda _m: None)
+    monkeypatch.setattr(whisper_model_manager, 'get_model_manager', lambda: mgr)
+
+    video = tmp_path / 'clip.mp4'
+    video.write_bytes(b'fake-video')
+    rec = SpeechRecognizer()
+
+    simplified = tmp_path / 'zh.srt'
+    rec._generate_subtitle_whisper_local(video, simplified, SpeechRecognitionConfig(language=LanguageCode.CHINESE_SIMPLIFIED))
+    written = simplified.read_text(encoding='utf-8')
+    assert '为我们揭示密码' in written
+    assert '为' in written and '為' not in written
+    assert '设计' in written and '設計' not in written
+
+    auto = tmp_path / 'auto.srt'
+    rec._generate_subtitle_whisper_local(video, auto, SpeechRecognitionConfig(language=LanguageCode.AUTO))
+    auto_text = auto.read_text(encoding='utf-8')
+    assert '为我们揭示密码' in auto_text
+    assert '為' not in auto_text
+
+    traditional = tmp_path / 'zhtw.srt'
+    rec._generate_subtitle_whisper_local(video, traditional, SpeechRecognitionConfig(language=LanguageCode.CHINESE_TRADITIONAL))
+    kept = traditional.read_text(encoding='utf-8')
+    assert '為我們' in kept
+
+
 def test_937_bilibili_downloader_prefers_simplified_chinese_over_traditional(tmp_path):
     dl = BilibiliDownloader(download_dir=tmp_path)
     # zh-HK sorts alphabetically BEFORE zh-Hans! Without explicit priority, glob/sorted picks zh-HK.
