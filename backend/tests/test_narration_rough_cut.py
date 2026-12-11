@@ -72,8 +72,12 @@ def test_narration_falls_back_to_a_connected_script():
     assert '模型没有返回' in plan.message
     assert [segment.beat_id for segment in plan.segments] == ['b1', 'b2', 'b3']
     assert plan.segments[0].audio_mode == 'narration'
-    assert plan.segments[0].text.startswith('故事从这里开始')
-    assert plan.segments[-1].text.startswith('最后')
+    assert '说出真相' in plan.segments[0].text
+    assert '这事，得从头讲' in plan.segments[0].text
+    assert '故事从这里开始' not in plan.script
+    assert '雨停了' in plan.segments[-1].text
+    assert '到最后才明白' in plan.segments[-1].text
+    assert '揭示' not in plan.script
 
 
 def test_long_story_keeps_connective_beats_and_aims_at_spoken_length():
@@ -433,6 +437,70 @@ def test_failed_story_cut_records_the_error_and_does_not_invent_a_plan(tmp_path,
     old_save = {'auto_start': False, 'story_cut': True, 'platforms': ['douyin']}
     restored = ImportOptions.model_validate(old_save)
     assert restored.story_cut is True and restored.auto_start is False
+
+
+def test_copied_summaries_become_spoken_simplified_commentary():
+    """The failure Jason saw: each line restates a critic's beat note, in Traditional Chinese."""
+    lines = [
+        (0.0, 2.2, '我剛不是死了嗎'),
+        (2.4, 5.0, '魂穿到了一個在鄉下生活了十八年的少女身上'),
+        (5.2, 8.0, '姐姐說文科班有什麼好'),
+        (8.2, 11.0, '搖搖非要去那所學校'),
+        (11.2, 14.0, '姐姐死活不答應'),
+        (14.2, 17.0, '班上有人笑她是鄉下來的'),
+        (17.2, 20.0, '她把答案寫成了2B'),
+        (20.2, 23.0, '密碼居然是她自己設計的'),
+        (23.2, 26.5, '榮家和季家根本沒有關係'),
+    ]
+    entries = [{'start': start, 'end': end, 'text': text} for start, end, text in lines]
+    notes = [
+        ('b1', 'setup', '揭示主角身份與背景，引發衝突。', '我剛不是死了嗎', 0, 1, 0.0, 5.0),
+        ('b2', 'rising', '搖搖對選校的熱情與姐姐的反對形成對比', '姐姐說文科班有什麼好', 2, 4, 5.2, 14.0),
+        ('b3', 'turn', '主角在教室裡展現出對文科班的優越感。', '她把答案寫成了2B', 5, 6, 14.2, 20.0),
+        ('b4', 'climax', '揭示核心密碼的設定，並暗示角色的特殊身份。', '密碼居然是她自己設計的', 7, 7, 20.2, 23.0),
+        ('b5', 'resolution', '主角通過回憶揭示榮家與季家無關聯，暗示其真實目的。', '榮家和季家根本沒有關係', 8, 8, 23.2, 26.5),
+    ]
+    beats = [
+        StoryBeat(
+            id=beat_id, act='act2', role=role, summary=summary, key_quote=quote,
+            start=start, end=end, start_row=start_row, end_row=end_row, importance=0.7,
+        )
+        for beat_id, role, summary, quote, start_row, end_row, start, end in notes
+    ]
+    story = StoryMap(
+        logline='揭示主角身份，並引發衝突。',
+        characters=[],
+        beats=beats,
+        duration_sec=26.5,
+        highlights=['b4'],
+    )
+
+    def llm(prompt: str) -> str:
+        if '口播总字数' not in prompt and '扩写成' not in prompt:
+            return json.dumps({'outline': ['揭示身份', '形成对比', '展现优越', '揭示密码', '暗示目的']}, ensure_ascii=False)
+        return json.dumps({
+            'title': '太奶',
+            'segments': [
+                {'beat_id': beat.id, 'text': f'{beat.summary}展現出後續的衝突。', 'quote': beat.key_quote}
+                for beat in beats
+            ],
+        }, ensure_ascii=False)
+
+    plan = build_narration_plan(story, entries, style='compact_recap', llm=llm, target_duration=60, language='zh')
+    script = plan.script
+    assert plan.plan_source == 'llm'
+    assert [segment.beat_id for segment in plan.segments] == ['b1', 'b2', 'b3', 'b4', 'b5']
+    assert all(segment.audio_mode == 'narration' for segment in plan.segments)
+    assert '揭示' not in script and '展现' not in script and '展現' not in script
+    assert '主角' not in script and '对比' not in script and '對比' not in script
+    assert '為' not in script and '沒' not in script and '設計' not in script and '搖' not in script and '榮' not in script
+    assert '我刚不是死了吗，魂穿到了' in plan.segments[0].text
+    assert '这事，得从头讲' in plan.segments[0].text
+    assert '姐姐' in script and '摇摇' in script
+    assert '2B' in script
+    assert '密码' in script and '设计' in script
+    assert '没有关系' in plan.segments[-1].text
+    assert '到最后才明白' in plan.segments[-1].text
 
 
 def test_request_rejects_unknown_fields():

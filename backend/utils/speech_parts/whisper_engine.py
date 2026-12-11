@@ -41,6 +41,29 @@ from backend.utils.speech_parts.whisper_clock import (
 logger = logging.getLogger("backend.utils.speech_recognizer")
 
 
+def simplify_whisper_cues(cues: list, config: SpeechRecognitionConfig, detected_language: str | None) -> None:
+    """Whisper's Chinese decoder often emits Traditional Chinese. Simplified requests get Simplified text."""
+    if config.language == LanguageCode.CHINESE_TRADITIONAL:
+        return
+    detected = str(detected_language or '').lower()
+    explicit_simplified = config.language == LanguageCode.CHINESE_SIMPLIFIED
+    auto_chinese = config.language == LanguageCode.AUTO and detected.startswith('zh')
+    if not explicit_simplified and not auto_chinese:
+        return
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+
+    for cue in cues:
+        if not isinstance(cue, dict):
+            continue
+        if cue.get('text'):
+            cue['text'] = to_simplified_zh(str(cue['text']))
+        words = cue.get('words')
+        if isinstance(words, list):
+            for word in words:
+                if isinstance(word, dict) and word.get('text'):
+                    word['text'] = to_simplified_zh(str(word['text']))
+
+
 def _sr():
     from backend.utils import speech_recognizer
 
@@ -388,6 +411,7 @@ def run_whisper_local(
         cues = [seg for seg in segments if (seg.get("text") or "").strip()]
         if not cues:
             raise SpeechRecognitionError("Whisper 未识别出任何语音内容")
+        simplify_whisper_cues(cues, config, getattr(_info, "language", None))
 
         body = segments_to_srt_fn(cues)
         if not srt_body_has_cue_text(body):

@@ -135,6 +135,58 @@ def test_story_map_falls_back_to_transcript_when_the_model_returns_nothing():
     assert story.logline
 
 
+def test_story_map_keeps_the_opening_and_writes_simplified_events():
+    lines = [
+        (0.0, 2.0, '我剛不是死了嗎'),
+        (2.2, 4.4, '魂穿到了一個在鄉下生活了十八年的少女身上'),
+        (4.6, 7.0, '姐姐說文科班有什麼好'),
+        (7.2, 9.4, '搖搖非要去那所學校'),
+        (9.6, 12.0, '姐姐死活不答應'),
+        (12.2, 14.4, '班上有人笑她是鄉下來的'),
+        (14.6, 17.0, '她把答案寫成了2B'),
+        (17.2, 19.4, '同學們都愣住了'),
+        (19.6, 22.0, '密碼居然是她自己設計的'),
+        (22.2, 25.0, '榮家和季家根本沒有關係'),
+    ]
+    entries = [{'start': start, 'end': end, 'text': text} for start, end, text in lines]
+
+    def llm(prompt: str) -> str:
+        if '因果关系' in prompt:
+            return json.dumps({
+                'logline': '揭示主角身份，並引發衝突。',
+                'characters': [{'name': '搖搖', 'description': '魂穿而來的少女'}, {'name': '姐姐', 'description': '反對選校'}],
+            }, ensure_ascii=False)
+        if '密码居然' in prompt or '密碼居然' in prompt:
+            return json.dumps({'beats': [{
+                'summary': '揭示核心密碼的設定，並暗示角色的特殊身份。',
+                'key_quote': '密碼居然是她自己設計的',
+                'start_quote': '密碼居然是她自己設計的',
+                'end_quote': '榮家和季家根本沒有關係',
+                'role': 'climax',
+                'importance': 0.9,
+            }]}, ensure_ascii=False)
+        return json.dumps({'beats': []}, ensure_ascii=False)
+
+    story = build_story_map(entries, llm=llm, window=WindowSize(600, 20, 8000, 'test'), language='zh')
+    assert story.beats[0].start == pytest.approx(0.0)
+    assert '死了' in story.beats[0].summary
+    assert '揭示' not in ' '.join(beat.summary for beat in story.beats)
+    assert any('密码' in beat.summary or '设计' in beat.summary for beat in story.beats)
+    spoken = ' '.join(beat.summary for beat in story.beats) + story.logline
+    assert '為' not in spoken and '設計' not in spoken and '並' not in spoken
+    assert any(person.name == '摇摇' for person in story.characters)
+
+
+def test_story_map_prompt_asks_for_events_and_simplified_chinese():
+    from backend.services.studio.story_map import _window_prompt
+    from backend.pipeline.editorial_v2.discourse_index import build_discourse_document
+    doc = build_discourse_document(_entries())
+    prompt = _window_prompt(doc, 0, len(doc.rows) - 1, simplified=True)
+    assert '谁对谁做了什么' in prompt
+    assert '简体中文' in prompt
+    assert '宁缺毋滥' not in prompt
+
+
 def test_empty_transcript_is_refused():
     from backend.core.failure_codes import UserFacingError
     with pytest.raises(UserFacingError):

@@ -17,6 +17,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from backend.core.failure_codes import UserFacingError
+from backend.services.studio.languages import wants_simplified_chinese
 from backend.pipeline.clip_finder import WindowSize
 from backend.pipeline.editorial_v2.discourse_index import (
     build_discourse_document,
@@ -152,13 +153,46 @@ def _clip(value: Any, limit: int) -> str:
     return str(value or '').strip()[:limit]
 
 
+_LABEL_RE = re.compile(
+    r'揭示|展现|展現|推动|推動|引发|引發|暗示|埋下|对比|對比|身份与|身份與|进入高潮|進入高潮|优越|優越|特殊身份'
+)
+
+
+def looks_like_plot_label(text: str) -> bool:
+    """A critic's label of a clip, not something a narrator would say happened."""
+    return bool(_LABEL_RE.search(text or ''))
+
+
+def first_spoken_event(text: str, limit: int = 80) -> str:
+    for part in re.split(r'[\s。！？!?]+', text or ''):
+        part = part.strip('，,、；;')
+        if len(part) >= 4 and not looks_like_plot_label(part):
+            return part[:limit]
+    return ''
+
+
+def _simplify_text(text: str) -> str:
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    return to_simplified_zh(text or '')
+
+
+def _simplify_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted = []
+    for entry in entries:
+        item = dict(entry)
+        if item.get('text'):
+            item['text'] = _simplify_text(str(item['text']))
+        converted.append(item)
+    return converted
+
+
 def _overlap_ratio(a0: float, a1: float, b0: float, b1: float) -> float:
     shared = max(0.0, min(a1, b1) - max(a0, b0))
     shorter = max(0.1, min(a1 - a0, b1 - b0))
     return shared / shorter
 
 
-def _ground_window(doc, first: int, last: int, raw_beats: Any) -> list[dict[str, Any]]:
+def _ground_window(doc, first: int, last: int, raw_beats: Any, *, simplified: bool = False) -> list[dict[str, Any]]:
     if not isinstance(raw_beats, list):
         return []
     radius = max(8, last - first + 1)
@@ -168,6 +202,10 @@ def _ground_window(doc, first: int, last: int, raw_beats: Any) -> list[dict[str,
         if not isinstance(raw, dict):
             continue
         # Timestamps on the payload are intentionally unread.
+        if simplified:
+            for field in ('summary', 'key_quote', 'start_quote', 'end_quote'):
+                if raw.get(field):
+                    raw[field] = _simplify_text(str(raw.get(field)))
         start_quote = _clip(raw.get('start_quote') or raw.get('key_quote'), 200)
         end_quote = _clip(raw.get('end_quote') or raw.get('key_quote'), 200)
         key_quote = _clip(raw.get('key_quote') or start_quote, 200)
@@ -215,6 +253,11 @@ def _ground_window(doc, first: int, last: int, raw_beats: Any) -> list[dict[str,
         summary = _clip(raw.get('summary') or key_quote or start_quote, 240)
         if not summary:
             continue
+        spoken = ' '.join(doc.rows[index].text for index in range(start_row, end_row + 1))
+        if looks_like_plot_label(summary):
+            event = first_spoken_event(spoken) or first_spoken_event(key_quote)
+            if event:
+                summary = event[:240]
         grounded.append({
             'role': role,
             'summary': summary,
@@ -394,22 +437,80 @@ def _characters_from(raw: Any, doc) -> list[dict[str, str]]:
     return [{'name': name[:40], 'description': ''} for name in seen[:8]]
 
 
-def _window_prompt(doc, first: int, last: int) -> str:
+def _beat_from_rows(doc, start_row: int, end_row: int, *, role: str, importance: float) -> dict[str, Any] | None:
+    start_row = max(0, start_row)
+    end_row = min(len(doc.rows) - 1, end_row)
+    if end_row < start_row:
+        return None
+    start = float(doc.rows[start_row].start)
+    end = float(doc.rows[end_row].end)
+    if end - start < 0.8:
+        return None
+    spoken = ' '.join(doc.rows[index].text.strip() for index in range(start_row, end_row + 1) if doc.rows[index].text.strip())
+    event = first_spoken_event(spoken, 240)
+    if not event:
+        return None
+    quote = doc.rows[start_row].text.strip()[:120] or event[:120]
+    return {
+        'role': role,
+        'summary': event[:240],
+        'key_quote': quote,
+        'start': round(start, 3),
+        'end': round(end, 3),
+        'start_row': int(start_row),
+        'end_row': int(end_row),
+        'importance': importance,
+        'highlights': [],
+        'cause_of': [],
+        'caused_by': [],
+    }
+
+
+def _cover_gaps(doc, beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the opening and any long stretch the model skipped. Narrow highlight picks drop the setup."""
+    if not doc.rows or not beats:
+        return beats
+    ordered = sorted(beats, key=lambda beat: (beat['start_row'], beat['end_row']))
+    added: list[dict[str, Any]] = []
+    cursor = 0
+    for beat in ordered:
+        gap = beat['start_row'] - cursor
+        # The opening is easy to skip when a model only keeps highlights. Later holes must be longer.
+        if gap >= (3 if cursor == 0 else 8):
+            role = 'setup' if cursor == 0 else 'rising'
+            weight = 0.62 if cursor == 0 else 0.4
+            filler = _beat_from_rows(doc, cursor, beat['start_row'] - 1, role=role, importance=weight)
+            if filler is not None:
+                added.append(filler)
+        cursor = max(cursor, int(beat['end_row']) + 1)
+    if len(doc.rows) - cursor >= 8:
+        filler = _beat_from_rows(doc, cursor, len(doc.rows) - 1, role='resolution', importance=0.4)
+        if filler is not None:
+            added.append(filler)
+    return ordered + added
+
+
+def _window_prompt(doc, first: int, last: int, *, simplified: bool = False) -> str:
     rows = format_discourse_rows(doc, first, last + 1)
+    script = '用简体中文写 summary，不要写繁体。\n' if simplified else ''
     return (
-        '你是剧情拉片编辑。下面是一段视频字幕，每行是「行号|时间|文本」。\n'
-        '只根据这些行整理推动故事的情节拍点。禁止编造时间戳，禁止输出 start 或 end 秒数。\n'
-        '每一拍的 start_quote 和 end_quote 必须从字幕里逐字抄写（各 8–40 字，能在某一行里找到），'
-        'key_quote 也必须是原文中的短句。\n'
+        '你是剧情编辑。下面是视频字幕，每行是「行号|时间|文本」。\n'
+        '找出这一窗里发生的事：谁对谁做了什么，为什么，结果是什么。\n'
+        'summary 写成一句能讲给人听的话，里面要有人或具体动作。'
+        '不要写「揭示」「展现」「推动」「暗示」「引发冲突」「埋下伏笔」这种评论。\n'
+        '人物用字幕里的名字，不要改称主角或角色。\n'
+        '如果这一窗靠近开头，第一拍必须是开场处境，谁在哪、刚发生了什么，不要跳过。\n'
+        'start_quote 和 end_quote 必须从字幕里逐字抄写（各 8–40 字），key_quote 也必须是原文。\n'
+        '禁止编造时间戳，禁止输出 start 或 end 秒数。\n'
         'role 只能是 hook, setup, rising, turn, climax, falling, resolution, aside 之一。\n'
-        'importance 是 0 到 1，只给真正改变局势的拍点高分。拍点之间不要大段重叠。\n'
-        f'这一窗大约 {last - first + 1} 行，挑 1–6 个拍点，宁缺毋滥。\n'
+        f'这一窗大约 {last - first + 1} 行，按时间写 2–6 拍，开头和转折都要在。\n'
+        f'{script}'
         '只返回 JSON：{"beats":[{"summary":"...","key_quote":"...","start_quote":"...","end_quote":"...","role":"rising","importance":0.5,"highlights":["..."]}]}\n\n'
         f'字幕：\n{rows}'
     )
 
 
-def _synth_prompt(beats: list[dict[str, Any]]) -> str:
+def _synth_prompt(beats: list[dict[str, Any]], *, simplified: bool = False) -> str:
     lines = []
     for beat in beats:
         lines.append(
@@ -419,11 +520,32 @@ def _synth_prompt(beats: list[dict[str, Any]]) -> str:
     body = '\n'.join(lines)
     return (
         '根据这些已经对齐到字幕的情节拍点，写一句 logline，列出主要人物，并用拍点 id 标出因果关系。\n'
-        '不要发明新的拍点，不要输出时间戳。caused_by 和 cause_of 只能使用下面出现过的 id。\n'
+        '人物用字幕里的名字，不要写成主角或角色。logline 讲谁做了什么，不要写成评论。\n'
+        + ('logline 和人物用简体中文，不要写繁体。\n' if simplified else '')
+        + '不要发明新的拍点，不要输出时间戳。caused_by 和 cause_of 只能使用下面出现过的 id。\n'
         '只返回 JSON：{"logline":"...","characters":[{"name":"...","description":"..."}],'
         '"links":[{"id":"b1","caused_by":[],"cause_of":["b2"]}]}\n\n'
         f'拍点：\n{body}'
     )
+
+
+def project_output_language(project_id: str) -> str:
+    """Audience language stored on the project. Missing projects stay on the source language."""
+    try:
+        from backend.core.database import SessionLocal
+        from backend.models.project import Project
+        with SessionLocal() as db:
+            project = db.get(Project, project_id)
+        if project is None:
+            return 'source'
+        config = getattr(project, 'processing_config', None) or {}
+        smart = config.get('smart_import') if isinstance(config, dict) else None
+        if isinstance(smart, dict) and smart.get('language'):
+            return str(smart['language'])
+        return 'source'
+    except Exception:  # noqa: BLE001 - story jobs still run when the project row is unreadable
+        logger.debug('story language lookup skipped', exc_info=True)
+        return 'source'
 
 
 def build_story_map(
@@ -431,8 +553,13 @@ def build_story_map(
     *,
     llm: Llm | None = None,
     window: WindowSize | None = None,
+    language: str | None = None,
 ) -> StoryMap:
     """Build a story map. `llm` receives a prompt and returns text. Quotes, not timestamps, set the cuts."""
+    sample = ' '.join(str(entry.get('text') or '') for entry in entries[:80])
+    simplified = wants_simplified_chinese(language, sample)
+    if simplified:
+        entries = _simplify_entries(entries)
     doc = build_discourse_document(entries)
     if not doc.rows:
         raise UserFacingError('没有可用字幕，无法整理剧情', code='timeline_empty')
@@ -442,13 +569,15 @@ def build_story_map(
     saw_model = False
     for first, last in turn_aware_windows(doc, size):
         try:
-            raw = caller(_window_prompt(doc, first, last))
+            raw = caller(_window_prompt(doc, first, last, simplified=simplified))
         except Exception as exc:  # noqa: BLE001 - one window must not sink the map
             logger.warning('story map window skipped (%s)', type(exc).__name__)
             continue
         saw_model = True
         parsed = _parse_json(raw)
-        collected.extend(_ground_window(doc, first, last, parsed.get('beats')))
+        collected.extend(_ground_window(doc, first, last, parsed.get('beats'), simplified=simplified))
+    if collected:
+        collected = _cover_gaps(doc, collected)
     source: Literal['llm', 'transcript'] = 'llm'
     if not collected:
         collected = _fallback_beats(doc)
@@ -458,12 +587,21 @@ def build_story_map(
     characters: list[dict[str, str]] = []
     if source == 'llm' and saw_model and collected:
         try:
-            synth = _parse_json(caller(_synth_prompt(collected)))
+            synth = _parse_json(caller(_synth_prompt(collected, simplified=simplified)))
         except Exception as exc:  # noqa: BLE001
             logger.warning('story map synthesis skipped (%s)', type(exc).__name__)
             synth = {}
         logline = _clip(synth.get('logline'), 300)
         characters = _characters_from(synth.get('characters'), doc)
+        if simplified:
+            logline = _simplify_text(logline)
+            for person in characters:
+                person['name'] = _simplify_text(person['name'])
+                person['description'] = _simplify_text(person['description'])
+            for beat in collected:
+                beat['summary'] = _simplify_text(beat['summary'])
+                beat['key_quote'] = _simplify_text(beat['key_quote'])
+                beat['highlights'] = [_simplify_text(item) for item in beat['highlights']]
         _apply_links(collected, synth.get('links'))
     else:
         characters = _characters_from([], doc)
@@ -555,7 +693,12 @@ def run_story_map_job(project_id: str, run_id: str) -> None:
     from backend.services.studio import store
 
     try:
-        story = build_story_map(load_entries(project_id), llm=default_llm, window=_window_for_runtime())
+        story = build_story_map(
+            load_entries(project_id),
+            llm=default_llm,
+            window=_window_for_runtime(),
+            language=project_output_language(project_id),
+        )
         payload = story.model_dump()
         payload.update(status='completed', run_id=run_id, error='', updated_at=store.now(), instance=store.INSTANCE)
     except Exception as exc:  # noqa: BLE001 - the worker must record a terminal state
