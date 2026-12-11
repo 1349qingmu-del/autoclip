@@ -3,6 +3,7 @@ import { t } from '../../../i18n'
 import { Btn, Segmented, StatusDot, fmtDuration } from '../../../ui'
 import { studioApi, errorText } from '../api'
 import type { Draft, RoughCutOrder, StoryBeat, StoryBeatRole, StoryMap } from '../types'
+import NarrationCut from './NarrationCut'
 
 function roleLabel(role: string) {
   switch (role as StoryBeatRole) {
@@ -211,6 +212,13 @@ export default function StoryMapPanel({
             })}
           </div>
 
+          <NarrationCut
+            projectId={projectId}
+            duration={duration}
+            order={order}
+            beatIds={order === 'custom' ? customIds : undefined}
+            onSeek={start => onSeek?.({ id: 'narration', act: 'act2', role: 'rising', summary: '', key_quote: '', start, end: start + 1, cause_of: [], caused_by: [], importance: 0 })}
+          />
           <div className="studio-story-cut">
             <h3>{t('studio.story_map.rough_cut')}</h3>
             <label className="studio-field">

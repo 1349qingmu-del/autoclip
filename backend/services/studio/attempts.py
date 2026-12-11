@@ -115,6 +115,10 @@ def public_workspace(data) -> dict:
     if isinstance(story, dict):
         from backend.services.studio.story_map import public_story_map
         view = {**view, 'story_map': public_story_map(story)}
+    narration = view.get('narration')
+    if isinstance(narration, dict):
+        from backend.services.studio.narration import public_narration
+        view = {**view, 'narration': public_narration(narration)}
     generation = view.get('generation')
     if isinstance(generation, dict):
         view = {**view, 'generation': {**generation, 'repeat_failure': repeat_failure(data)}}

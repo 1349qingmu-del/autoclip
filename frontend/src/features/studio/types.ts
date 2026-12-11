@@ -69,6 +69,45 @@ export interface StoryMap {
   updated_at?: string
 }
 export type RoughCutOrder = 'chronological' | 'cold_open' | 'custom'
+export type NarrationStyle = 'suspense' | 'compact_recap' | 'casual' | 'deep_analysis' | 'custom'
+export type NarrationAudioMode = 'narration' | 'original' | 'mixed'
+export interface NarrationSegment {
+  id: string
+  beat_id: string
+  audio_mode: NarrationAudioMode
+  text: string
+  quote: string
+  start: number
+  end: number
+  play_start: number
+  play_end: number
+  timeline_start: number
+  timeline_end: number
+  output_duration: number
+  audio_duration: number
+  has_audio?: boolean
+  speed?: number
+  pad?: number
+}
+export interface NarrationPlan {
+  version: 1
+  status: 'idle' | 'running' | 'completed' | 'synthesizing' | 'ready' | 'rendering' | 'rendered' | 'failed'
+  style: NarrationStyle
+  style_prompt: string
+  target_duration: number
+  order: RoughCutOrder
+  voice: string
+  speed: number
+  title: string
+  script: string
+  segments: NarrationSegment[]
+  has_video?: boolean
+  has_srt?: boolean
+  draft_id?: string
+  error?: string
+  progress?: number
+  message?: string
+}
 /** Index of the track point covering `time` (absolute seconds), or -1 without a track. */
 export function shotIndexAt(scene: Scene | undefined, time: number): number {
   const track = scene?.crop_track || []
@@ -239,6 +278,7 @@ export interface Workspace {
   resume_point?: { point: string; label: string } | null
   analysis: null | { run_id?: string; status: 'running' | 'awaiting_confirmation' | 'completed' | 'failed'; phase?: 'screening' | 'production' | 'rendering'; message?: string; percent?: number; progress_percent?: number; progress_stage?: string; progress_approximate?: boolean; progress_since?: number; progress_message?: string; created_at?: string; error?: string; error_code?: string; upstream_error_type?: string; failure_stage?: string; billable_calls_before_failure?: number; quota_precheck?: 'skipped' | 'ok' | 'exhausted' | 'unavailable'; provider?: string; coverage?: { duration?:number; note?: string; sample_interval?: number }; outcome?: 'completed' | 'partial' | 'failed' }
   story_map?: StoryMap | null
+  narration?: NarrationPlan | null
 }
 export const languages = [{ value: 'source', label: '原语言' }, { value: 'zh', label: '简体中文' }, { value: 'en', label: 'English' }, { value: 'ja', label: '日本語' }, { value: 'fa', label: 'فارسی' }] as const
 export const emptyWorkspace: Workspace = { drafts: [], events: [], jobs: [], analysis: null }
