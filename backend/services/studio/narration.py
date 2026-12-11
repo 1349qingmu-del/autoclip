@@ -7,6 +7,7 @@ subtitle rows from the story map.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -16,8 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from backend.core.failure_codes import UserFacingError
 from backend.pipeline.editorial_v2.discourse_index import build_discourse_document
 from backend.pipeline.editorial_v2.quote_aligner import align_quote_to_row
-from backend.services.studio.narration_render import TimedPiece, align_timeline, render_narrated_video, render_srt
-from backend.services.studio.rough_cut import RoughCutPlan, RoughSegment, draft_from_plan, plan_rough_cut
+from backend.services.studio.narration_render import DUCK, TimedPiece, align_timeline, render_narrated_video, render_srt
+from backend.services.studio.rough_cut import RoughCutPlan, RoughSegment, draft_from_plan
 from backend.services.studio.story_map import StoryBeat, StoryMap, _parse_json, default_llm, load_entries, public_story_map
 from backend.services.studio.tts import DEFAULT_VOICE, normalize_voice, synthesize as tts_synthesize
 
@@ -56,13 +57,13 @@ class NarrationRequest(BaseModel):
 class NarrationSegmentUpdate(BaseModel):
     model_config = ConfigDict(extra='forbid')
     id: str = Field(pattern=r'^n\d+$', min_length=2, max_length=12)
-    text: str = Field(default='', max_length=500)
+    text: str = Field(default='', max_length=800)
     audio_mode: AudioMode
 
 
 class NarrationUpdate(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    segments: list[NarrationSegmentUpdate] = Field(min_length=1, max_length=30)
+    segments: list[NarrationSegmentUpdate] = Field(min_length=1, max_length=48)
 
 
 class NarrationSegment(BaseModel):
@@ -70,7 +71,7 @@ class NarrationSegment(BaseModel):
     id: str = Field(pattern=r'^n\d+$')
     beat_id: str
     audio_mode: AudioMode
-    text: str = Field(default='', max_length=500)
+    text: str = Field(default='', max_length=800)
     quote: str = Field(default='', max_length=200)
     start: float = Field(ge=0)
     end: float = Field(gt=0)
@@ -106,7 +107,8 @@ class NarrationPlan(BaseModel):
     speed: float = Field(default=1, ge=0.8, le=1.3)
     title: str = ''
     script: str = ''
-    segments: list[NarrationSegment] = Field(default_factory=list, max_length=30)
+    plan_source: Literal['llm', 'fallback', ''] = ''
+    segments: list[NarrationSegment] = Field(default_factory=list, max_length=48)
     video_rel: str = ''
     srt_rel: str = ''
     draft_id: str = ''
@@ -129,58 +131,124 @@ def _spoken_script(segments: list[NarrationSegment] | list[dict]) -> str:
         text = (segment.text if isinstance(segment, NarrationSegment) else segment.get('text') or '').strip()
         if text and mode != 'original':
             lines.append(text)
-    return '\n'.join(lines)[:4000]
+    return '\n'.join(lines)[:16000]
 
 
-def _fallback_line(index: int, beat: StoryBeat, style: str) -> str:
+def spoken_bounds(target_duration: float, speed: float = 1.0) -> tuple[int, int]:
+    """Chinese narration is about four characters a second. Target length is spoken text, not footage."""
+    rate = max(0.8, min(1.3, float(speed or 1)))
+    low = max(80, int(round(float(target_duration) * 3.9 * rate)))
+    high = max(low + 40, int(round(float(target_duration) * 4.7 * rate)))
+    return low, high
+
+
+def spoken_len(text: str) -> int:
+    return len(re.sub(r'\s+', '', text or ''))
+
+
+def beats_for_narration(story: StoryMap, order: str, beat_ids: list[str] | None, *, limit: int = 40) -> list[StoryBeat]:
+    """Every beat that carries the arc. Target duration does not drop connective scenes."""
+    by_id = {beat.id: beat for beat in story.beats}
+    if beat_ids:
+        chosen = [by_id[beat_id] for beat_id in beat_ids if beat_id in by_id]
+    else:
+        chosen = sorted(story.beats, key=lambda beat: (beat.start, beat.end))
+    if len(chosen) > limit:
+        must = {0, len(chosen) - 1}
+        for index, beat in enumerate(chosen):
+            if beat.role in ('setup', 'hook', 'turn', 'climax', 'resolution'):
+                must.add(index)
+        step = (len(chosen) - 1) / max(limit - 1, 1)
+        for slot in range(limit):
+            must.add(min(len(chosen) - 1, int(round(slot * step))))
+        ordered = sorted(must)
+        if len(ordered) > limit:
+            take = (len(ordered) - 1) / max(limit - 1, 1)
+            ordered = sorted({ordered[min(len(ordered) - 1, int(round(slot * take)))] for slot in range(limit)})
+        chosen = [chosen[index] for index in ordered]
+    if order == 'cold_open' and len(chosen) > 1:
+        climax = max(chosen, key=lambda beat: (beat.role == 'climax', beat.importance, -beat.start))
+        chosen = [climax, *[beat for beat in chosen if beat.id != climax.id]]
+    return chosen
+
+
+def _arc_line(index: int, total: int, beat: StoryBeat) -> str:
     summary = beat.summary.strip()
-    if style == 'suspense' and index == 0:
-        return f'先记住这个结果：{summary}'
-    if style == 'suspense':
-        return f'回到前面，{summary}'
-    if style == 'casual':
-        return f'然后你就看到，{summary}' if index else f'简单说，{summary}'
-    if style == 'deep_analysis':
-        return f'这里真正改变局势的是，{summary}'
+    quote = beat.key_quote.strip()
+    detail = f'{summary}。原话是：{quote}' if quote and quote not in summary else summary
     if index == 0:
-        return summary
-    return f'所以，{summary}'
+        return f'故事从这里开始：{detail}'
+    if index == total - 1:
+        return f'最后，{detail}'
+    if beat.role == 'climax':
+        return f'于是到了这一步，{detail}'
+    if beat.role == 'turn':
+        return f'但是，{detail}'
+    return f'接着，{detail}'
 
 
-def _fallback_segments(beats: list[StoryBeat], style: str) -> list[dict[str, Any]]:
-    rows = []
-    for index, beat in enumerate(beats):
-        punch = beat.role in ('climax', 'resolution') and index not in (0, len(beats) - 1) and (beat.end - beat.start) >= 2
-        mode: AudioMode = 'original' if punch else 'narration'
-        if index == len(beats) - 1 and beat.role == 'resolution':
-            mode = 'narration'
-        rows.append({
-            'beat_id': beat.id,
-            'audio_mode': mode,
-            'text': '' if mode == 'original' else _fallback_line(index, beat, style)[:500],
-            'quote': beat.key_quote or beat.summary[:80],
-        })
-    if rows and all(row['audio_mode'] == 'original' for row in rows):
-        rows[0]['audio_mode'] = 'narration'
-        rows[0]['text'] = _fallback_line(0, beats[0], style)
-    return rows
+def _row_text(doc, start_row: int, end_row: int, limit: int) -> str:
+    if doc is None or not getattr(doc, 'rows', None):
+        return ''
+    start_row = max(0, min(start_row, len(doc.rows) - 1))
+    end_row = max(start_row, min(end_row, len(doc.rows) - 1))
+    text = ' '.join(doc.rows[index].text for index in range(start_row, end_row + 1))
+    return re.sub(r'\s+', ' ', text).strip()[:limit]
 
 
-def _prompt(beats: list[StoryBeat], style: str, style_prompt: str, order: str) -> str:
-    lines = []
+def _story_context(story: StoryMap, beats: list[StoryBeat], doc, *, excerpt: int) -> str:
+    characters = '、'.join(person.name for person in story.characters) or '未点名'
+    links = []
     for beat in beats:
-        lines.append(
+        if beat.caused_by or beat.cause_of:
+            links.append(f"{beat.id} 起因 {'、'.join(beat.caused_by) or '无'}，导致 {'、'.join(beat.cause_of) or '无'}")
+    blocks = [
+        f'一句话：{story.logline}',
+        f'人物：{characters}',
+        '因果：' + ('；'.join(links) if links else '按时间先后'),
+    ]
+    for index, beat in enumerate(beats):
+        spoken = _row_text(doc, beat.start_row, beat.end_row, excerpt)
+        gap = ''
+        if index + 1 < len(beats):
+            gap = _row_text(doc, beat.end_row + 1, beats[index + 1].start_row - 1, max(80, excerpt // 2))
+        blocks.append(
             f"{beat.id} | {beat.role} | {beat.summary} | 原句：{beat.key_quote}"
+            + (f" | 字幕：{spoken}" if spoken else '')
+            + (f" | 随后：{gap}" if gap else '')
         )
+    return '\n'.join(blocks)
+
+
+def _outline_prompt(context: str, order: str) -> str:
     return (
-        '你在写一条完整的视频解说，不是给每个片段单独起标题。听完要能看懂因果。\n'
+        '先读完整段素材，列出故事从开端到收束的提纲。要包含起因、发展、转折、高潮和结局，'
+        '不要只列高光。每一条都接上一条。不要编造字幕里没有的事。不要输出时间戳。\n'
+        f'顺序：{order}\n'
+        '只返回 JSON：{"outline":["..."]}\n\n'
+        + context
+    )
+
+
+def _script_prompt(context: str, outline: list[str], style: str, style_prompt: str, order: str, low: int, high: int) -> str:
+    outline_text = '\n'.join(f'{index + 1}. {line}' for index, line in enumerate(outline))
+    return (
+        '把下面的提纲写成一条连续的解说，像剪映的剧情粗剪：观众从头听到尾能看懂因果。\n'
         f'风格：{_guide(style, style_prompt)}\n'
-        f'叙事顺序已经排好（{order}），必须按这个顺序，每个 id 只能出现一次。\n'
-        'audio_mode 只能是 narration（旁白讲，原声压低）、original（这一拍只留原对白，text 留空）、'
-        'mixed（旁白叠在压低的原声上）。关键对白或情绪顶点用 original，其余用 narration 把故事接上。\n'
-        'quote 必须从该拍的原句里逐字抄一小段。不要输出时间戳。不要编造素材里没有的情节。\n'
-        '只返回 JSON：{"title":"...","segments":[{"beat_id":"b1","audio_mode":"narration","text":"...","quote":"..."}]}\n\n'
-        '情节拍点：\n' + '\n'.join(lines)
+        f'口播总字数必须在 {low} 到 {high} 个字之间（不计空白）。写短了就不合格。\n'
+        '每一句都要接上一句，用因果、然后、但是、与此同时把故事串起来。不要写成互不相干的高光点评。\n'
+        '按给定顺序覆盖每一个 id，每个 id 只出现一次。text 只讲这一段字幕里发生的事，并点出它和上一段的关系。\n'
+        'quote 必须从该段字幕或原句里逐字抄一小段。不要输出时间戳，不要编造素材里没有的情节。\n'
+        '只返回 JSON：{"title":"...","segments":[{"beat_id":"b1","text":"...","quote":"..."}]}\n\n'
+        f'提纲：\n{outline_text}\n\n素材：\n{context}\n\n顺序：{order}'
+    )
+
+
+def _expand_prompt(previous: str, low: int, high: int) -> str:
+    return (
+        f'上一条解说只有 {spoken_len(previous)} 个字，短于要求。请扩写成 {low} 到 {high} 个字，'
+        '仍然只依据给定字幕，把起因、过渡和结果写全。保持同样的 JSON 和 beat_id，不要编造新情节。\n\n'
+        + previous
     )
 
 
@@ -208,6 +276,46 @@ def _ground_span(doc, beat: StoryBeat, quote: str) -> tuple[float, float, int, i
     return round(start, 3), round(end, 3), start_row, end_row, used
 
 
+def _segments_from_rows(beats: list[StoryBeat], rows: list[dict], doc) -> list[NarrationSegment]:
+    by_beat = {}
+    for row in rows:
+        if isinstance(row, dict) and str(row.get('beat_id') or '') in {beat.id for beat in beats}:
+            by_beat[str(row['beat_id'])] = row
+    segments: list[NarrationSegment] = []
+    for index, beat in enumerate(beats):
+        raw = by_beat.get(beat.id) or {}
+        quote = str(raw.get('quote') or beat.key_quote or '')
+        start, end, start_row, end_row, quote = _ground_span(doc, beat, quote)
+        text = str(raw.get('text') or '').strip()[:800]
+        if not text:
+            text = _arc_line(index, len(beats), beat)[:800]
+        segments.append(NarrationSegment(
+            id=f'n{index + 1}',
+            beat_id=beat.id,
+            audio_mode='narration',
+            text=text,
+            quote=quote,
+            start=start,
+            end=max(end, start + 0.4),
+            start_row=start_row,
+            end_row=end_row,
+            play_start=start,
+            play_end=max(end, start + 0.4),
+        ))
+    return segments
+
+
+def _usable_rows(parsed: dict, beats: list[StoryBeat]) -> list[dict]:
+    rows = parsed.get('segments') if isinstance(parsed, dict) else None
+    if not isinstance(rows, list):
+        return []
+    known = {beat.id for beat in beats}
+    found = [row for row in rows if isinstance(row, dict) and str(row.get('beat_id') or '') in known and str(row.get('text') or '').strip()]
+    if len(found) < max(1, len(beats) // 2):
+        return []
+    return found
+
+
 def build_narration_plan(
     story: StoryMap,
     entries: list[dict[str, Any]] | None,
@@ -223,60 +331,47 @@ def build_narration_plan(
 ) -> NarrationPlan:
     if story.status != 'completed' or not story.beats:
         raise UserFacingError('请先整理剧情地图，再生成解说粗剪')
-    rough = plan_rough_cut(
-        story,
-        target_duration=target_duration,
-        order=order,  # type: ignore[arg-type]
-        beat_ids=beat_ids,
-        instruction=style_prompt if style == 'custom' else '',
-    )
-    by_id = {beat.id: beat for beat in story.beats}
-    chosen = [by_id[segment.beat_id] for segment in rough.segments if segment.beat_id in by_id]
+    chosen = beats_for_narration(story, order, beat_ids)
     if not chosen:
         raise UserFacingError('没有足够的情节拍点来生成解说')
     doc = build_discourse_document(entries or [])
     if not doc.rows:
         doc = None
+    low, high = spoken_bounds(target_duration, speed)
+    excerpt = 420 if len(chosen) <= 12 else 180
+    context = _story_context(story, chosen, doc, excerpt=excerpt)
     caller = llm or default_llm
     parsed: dict[str, Any] = {}
+    plan_source: Literal['llm', 'fallback'] = 'llm'
+    notice = ''
     try:
-        parsed = _parse_json(caller(_prompt(chosen, style, style_prompt, order)))
-    except Exception as exc:  # noqa: BLE001 - a bad model reply still leaves a connective script
-        logger.warning('narration plan model skipped (%s)', type(exc).__name__)
-        parsed = {}
-    raw_rows = parsed.get('segments') if isinstance(parsed, dict) else None
-    by_beat: dict[str, dict] = {}
-    if isinstance(raw_rows, list):
-        for row in raw_rows:
-            if isinstance(row, dict) and str(row.get('beat_id') or '') in by_id:
-                by_beat[str(row['beat_id'])] = row
-    fallback = {row['beat_id']: row for row in _fallback_segments(chosen, style)}
-    segments: list[NarrationSegment] = []
-    for index, beat in enumerate(chosen):
-        raw = by_beat.get(beat.id) or fallback[beat.id]
-        mode = str(raw.get('audio_mode') or 'narration')
-        if mode not in ('narration', 'original', 'mixed'):
-            mode = 'narration'
-        quote = str(raw.get('quote') or beat.key_quote or '')
-        start, end, start_row, end_row, quote = _ground_span(doc, beat, quote)
-        text = str(raw.get('text') or '').strip()[:500]
-        if mode != 'original' and not text:
-            text = _fallback_line(index, beat, style)[:500]
-        if mode == 'original':
-            text = ''
-        segments.append(NarrationSegment(
-            id=f'n{index + 1}',
-            beat_id=beat.id,
-            audio_mode=mode,  # type: ignore[arg-type]
-            text=text,
-            quote=quote,
-            start=start,
-            end=max(end, start + 0.4),
-            start_row=start_row,
-            end_row=end_row,
-            play_start=start,
-            play_end=max(end, start + 0.4),
-        ))
+        outline = _parse_json(caller(_outline_prompt(context, order))).get('outline')
+        if not isinstance(outline, list):
+            outline = [beat.summary for beat in chosen]
+        outline = [str(item).strip() for item in outline if str(item).strip()][:16]
+        parsed = _parse_json(caller(_script_prompt(context, outline, style, style_prompt, order, low, high)))
+        rows = _usable_rows(parsed, chosen)
+        draft_text = '\n'.join(str(row.get('text') or '') for row in rows)
+        if rows and spoken_len(draft_text) < low:
+            logger.info('narration plan path=llm-retry chars_below=%s target=%s-%s', spoken_len(draft_text), low, high)
+            expanded = _parse_json(caller(_expand_prompt(draft_text + '\n\n' + context[:6000], low, high)))
+            longer = _usable_rows(expanded, chosen)
+            longer_text = '\n'.join(str(row.get('text') or '') for row in longer)
+            if longer and spoken_len(longer_text) >= spoken_len(draft_text):
+                parsed = expanded
+                rows = longer
+        if not rows:
+            raise ValueError('unusable narration json')
+        logger.info('narration plan path=llm beats=%s chars=%s', len(chosen), spoken_len('\n'.join(str(row.get('text') or '') for row in rows)))
+    except Exception as exc:  # noqa: BLE001 - a failed model must not look like a finished recap
+        logger.warning('narration plan path=fallback reason=%s beats=%s', type(exc).__name__, len(chosen))
+        plan_source = 'fallback'
+        notice = '解说模型没有返回可用文案，已按剧情顺序串成一篇提纲，请检查后再合成。'
+        parsed = {'title': story.logline or '解说粗剪', 'segments': [
+            {'beat_id': beat.id, 'text': _arc_line(index, len(chosen), beat), 'quote': beat.key_quote}
+            for index, beat in enumerate(chosen)
+        ]}
+    segments = _segments_from_rows(chosen, parsed.get('segments') or [], doc)
     title = str((parsed or {}).get('title') or story.logline or '解说粗剪').strip()[:200] or '解说粗剪'
     plan = NarrationPlan(
         status='completed',
@@ -288,6 +383,8 @@ def build_narration_plan(
         speed=float(speed),
         title=title,
         script=_spoken_script(segments),
+        plan_source=plan_source,
+        message=notice,
         segments=segments,
     )
     return _with_preview_timeline(plan, None)
@@ -481,7 +578,7 @@ def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
     ordered: list[NarrationSegment] = []
     for index, item in enumerate(body.segments, start=1):
         current = by_id[item.id].model_copy(update={
-            'text': '' if item.audio_mode == 'original' else item.text.strip()[:500],
+            'text': '' if item.audio_mode == 'original' else item.text.strip()[:800],
             'audio_mode': item.audio_mode,
             'audio_rel': '',
             'audio_duration': 0,
@@ -596,7 +693,7 @@ def _pieces(plan: NarrationPlan) -> tuple[list[TimedPiece], list[str | None]]:
             pad=segment.pad or 0,
             output_duration=segment.output_duration or max(0.1, (segment.play_end or segment.end) - (segment.play_start or segment.start)),
             timeline_start=segment.timeline_start,
-            duck={'narration': 0.15, 'mixed': 0.18, 'original': 1.0}.get(segment.audio_mode, 0.15),
+            duck=DUCK.get(segment.audio_mode, 0.0),
         ))
         voices.append(segment.audio_rel or None)
     return pieces, voices

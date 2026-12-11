@@ -3085,5 +3085,7 @@
   "studio.narration.voice.yunjian": "يونجيان",
   "studio.narration.voice.xiaoyi": "شياويي",
   "studio.narration.voice.andrew": "Andrew",
-  "studio.narration.voice.aria": "Aria"
+  "studio.narration.voice.aria": "Aria",
+  "studio.import.story_cut": "مونتاج القصة",
+  "studio.import.story_cut_hint": "يرتّب القصة ويكتب الرواية. لا ينشئ مقاطع تلقائياً."
 }

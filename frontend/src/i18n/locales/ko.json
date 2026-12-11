@@ -3085,5 +3085,7 @@
   "studio.narration.voice.yunjian": "윈젠",
   "studio.narration.voice.xiaoyi": "샤오이",
   "studio.narration.voice.andrew": "Andrew",
-  "studio.narration.voice.aria": "Aria"
+  "studio.narration.voice.aria": "Aria",
+  "studio.import.story_cut": "스토리 러프컷",
+  "studio.import.story_cut_hint": "스토리를 정리하고 내레이션을 씁니다. 클립은 자동으로 만들지 않습니다."
 }

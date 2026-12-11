@@ -227,6 +227,35 @@ def _prepare_obs_replay(project_id, obs_replay):
     )
 
 
+def _prepare_story_subtitles(project_id):
+    """Download is already done. Transcribe if needed, then stop before any clip generation."""
+    _j = jobs_facade()
+    video = _j.source(project_id)
+    srt = video.parent / 'input.srt'
+    from backend.utils.text_processor import TextProcessor
+    if not TextProcessor.has_usable_srt(srt):
+        _j.store.change(project_id, lambda data: data['analysis'].update(
+            message='正在生成字幕', progress_stage='SUBTITLE', progress_message='正在生成字幕'))
+        from backend.services.studio import readiness
+        readiness.require_transcription(stage='SUBTITLE', srt_available=False, analysis_mode='subtitle')
+        from backend.utils.speech_parts.routing import generate_subtitle_for_video
+        generate_subtitle_for_video(video, output_path=srt)
+        if not TextProcessor.has_usable_srt(srt):
+            raise UserFacingError('没有得到可用字幕，无法整理剧情')
+
+    def finish(data):
+        analysis = data.get('analysis') or {}
+        analysis.update(
+            status='completed', phase='screening', story_cut=True, outcome='completed',
+            message='字幕已准备好，可以整理剧情', progress_stage='DONE', progress_message='字幕已准备好，可以整理剧情',
+        )
+        data['analysis'] = analysis
+        if isinstance(data.get('generation'), dict):
+            data['generation'].update(status='completed', story_cut=True, auto_start=False)
+    _j.store.change(project_id, finish)
+    _j.mark_project(project_id, 'completed', awaiting_confirmation=False)
+
+
 @_tracked('screening')
 def _inspect(project_id, options, url, browser):
     _j = jobs_facade()
@@ -243,6 +272,9 @@ def _inspect(project_id, options, url, browser):
         elif (obs_replay := _j._pending_obs_replay(project_id)):
             with llm_usage.timed('download'):
                 _j._prepare_obs_replay(project_id, obs_replay)
+        if getattr(options, 'story_cut', False):
+            _prepare_story_subtitles(project_id)
+            return
         _j.store.change(project_id, lambda data:(data['analysis'].pop('percent', None), data['analysis'].update(message='快速判断适合的制作类型')))
         plan = recommend(_j.source(project_id), options)
         try:

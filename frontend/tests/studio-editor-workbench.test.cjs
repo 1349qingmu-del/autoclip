@@ -5,6 +5,16 @@ const path = require('node:path')
 
 const read = rel => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8')
 
+test('import screen can start a story rough cut without generating clips', () => {
+  const source = read('src/features/studio/CreativeImport.tsx')
+  assert.match(source, /data-testid="launcher-story-cut-btn"/)
+  assert.match(source, /data-testid="story-cut-submit"/)
+  assert.match(source, /t\('studio\.import\.story_cut'\)/)
+  assert.match(source, /storyCut \? 'false' : 'true'/)
+  assert.match(source, /story_cut/)
+  assert.match(source, /t\("生成成片"\)/)
+})
+
 test('L2 Studio Workbench routing and entrypoints are wired across Home, Project, and App', () => {
   const app = read('src/App.tsx')
   const detail = read('src/pages/ProjectDetailPage.tsx')

@@ -220,7 +220,7 @@ export default function NarrationCut({
                   {segment.audio_mode !== 'original' && (
                     <textarea
                       rows={2}
-                      maxLength={500}
+                      maxLength={800}
                       value={segment.text}
                       placeholder={t('studio.narration.script_placeholder')}
                       onChange={event => setEdits(prev => prev.map((item, itemIndex) => itemIndex === index ? { ...item, text: event.target.value } : item))}

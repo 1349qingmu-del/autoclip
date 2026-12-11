@@ -547,6 +547,8 @@ class ImportOptions(BaseModel):
     branding: BrandingOptions = Field(default_factory=BrandingOptions)
     source_window: SourceWindow | None = None
     skip_transcription: bool = False
+    # Import the source and subtitles only, then stop so the user can write a story rough cut.
+    story_cut: bool = False
 
     @field_validator('language', mode='before')
     @classmethod

@@ -3085,5 +3085,7 @@
   "studio.narration.voice.yunjian": "ユンジエン",
   "studio.narration.voice.xiaoyi": "シャオイー",
   "studio.narration.voice.andrew": "Andrew",
-  "studio.narration.voice.aria": "Aria"
+  "studio.narration.voice.aria": "Aria",
+  "studio.import.story_cut": "物語の粗編",
+  "studio.import.story_cut_hint": "物語を整理してナレーションを書きます。自動では切り出しません。"
 }

@@ -38,14 +38,15 @@ def _entries():
 
 
 def _llm(prompt: str) -> str:
-    assert '完整的视频解说' in prompt
+    if '口播总字数' not in prompt and '扩写成' not in prompt:
+        return json.dumps({'outline': ['他说出真相', '她因此离开', '雨停时重逢']}, ensure_ascii=False)
     assert '9999' not in prompt
     return json.dumps({
         'title': '雨停之前',
         'segments': [
-            {'beat_id': 'b1', 'audio_mode': 'narration', 'text': '他终于把藏了很久的真相说了出来。', 'quote': '说出真相', 'start': 9999, 'end': 10000},
-            {'beat_id': 'b2', 'audio_mode': 'original', 'text': '不要念这段', 'quote': '决定离开', 'start': 1, 'end': 2},
-            {'beat_id': 'b3', 'audio_mode': 'narration', 'text': '多年以后，他们在雨停的车站重逢。', 'quote': '雨停了', 'start': 4, 'end': 9},
+            {'beat_id': 'b1', 'audio_mode': 'original', 'text': '他终于把藏了很久的真相说了出来。', 'quote': '说出真相', 'start': 9999, 'end': 10000},
+            {'beat_id': 'b2', 'text': '所以她听完就决定离开。', 'quote': '决定离开', 'start': 1, 'end': 2},
+            {'beat_id': 'b3', 'text': '多年以后，他们在雨停的车站重逢。', 'quote': '雨停了', 'start': 4, 'end': 9},
         ],
     }, ensure_ascii=False)
 
@@ -53,24 +54,66 @@ def _llm(prompt: str) -> str:
 def test_narration_plan_is_one_script_and_ignores_fake_timestamps():
     plan = build_narration_plan(_story(), _entries(), style='compact_recap', llm=_llm, target_duration=60)
     assert plan.title == '雨停之前'
+    assert plan.plan_source == 'llm'
     assert [segment.beat_id for segment in plan.segments] == ['b1', 'b2', 'b3']
-    assert plan.segments[1].audio_mode == 'original'
-    assert plan.segments[1].text == ''
+    assert [segment.audio_mode for segment in plan.segments] == ['narration', 'narration', 'narration']
     assert '他终于把藏了很久的真相说了出来。' in plan.script
+    assert '所以她听完就决定离开。' in plan.script
     assert '多年以后，他们在雨停的车站重逢。' in plan.script
-    assert '不要念这段' not in plan.script
     assert plan.segments[0].start < 30
     assert plan.segments[0].end <= 8
     assert all(segment.start < 100 for segment in plan.segments)
-    assert plan.script.count('\n') == 1
+    assert plan.script.count('\n') == 2
 
 
 def test_narration_falls_back_to_a_connected_script():
     plan = build_narration_plan(_story(), _entries(), style='casual', llm=lambda _prompt: '{}', target_duration=60)
-    assert plan.segments
-    assert plan.script
+    assert plan.plan_source == 'fallback'
+    assert '模型没有返回' in plan.message
+    assert [segment.beat_id for segment in plan.segments] == ['b1', 'b2', 'b3']
     assert plan.segments[0].audio_mode == 'narration'
-    assert plan.segments[0].text.startswith('简单说')
+    assert plan.segments[0].text.startswith('故事从这里开始')
+    assert plan.segments[-1].text.startswith('最后')
+
+
+def test_long_story_keeps_connective_beats_and_aims_at_spoken_length():
+    from backend.services.studio.narration import spoken_bounds, spoken_len
+    roles = ['setup', 'rising', 'rising', 'turn', 'rising', 'climax', 'falling', 'resolution']
+    beats = []
+    for index, role in enumerate(roles):
+        start = index * 140
+        beats.append(StoryBeat(
+            id=f'b{index + 1}', act='act2', role=role, summary=f'第{index + 1}段把故事往前推了一步',
+            key_quote=f'原句{index + 1}', start=start, end=start + 30, start_row=index, end_row=index,
+            importance=0.4,
+        ))
+    story = StoryMap(logline='一个人从误会走到和解。', beats=beats, duration_sec=1200, highlights=['b6'])
+    low, high = spoken_bounds(90)
+    sentence = '接着他把这一步的原因和后面的结果说清楚，让人听得懂情节是怎么连上的，前后才成为一件事，因此能跟上。'
+
+    calls = {'expand': 0}
+
+    def llm(prompt: str) -> str:
+        if '口播总字数' not in prompt and '扩写成' not in prompt:
+            return json.dumps({'outline': ['开端', '发展', '转折', '高潮', '结局']}, ensure_ascii=False)
+        text = '太短了。'
+        if '扩写成' in prompt:
+            calls['expand'] += 1
+            text = sentence
+        segments = []
+        for index in range(8):
+            segments.append({'beat_id': f'b{index + 1}', 'text': text, 'quote': f'原句{index + 1}'})
+        return json.dumps({'title': '从误会到和解', 'segments': segments}, ensure_ascii=False)
+
+    plan = build_narration_plan(story, [], style='compact_recap', llm=llm, target_duration=90)
+    assert [segment.beat_id for segment in plan.segments] == [f'b{index}' for index in range(1, 9)]
+    assert any(segment.beat_id == 'b3' and '接着' in segment.text for segment in plan.segments)
+    assert any(segment.beat_id == 'b4' for segment in plan.segments)
+    assert plan.segments[5].beat_id == 'b6'
+    assert calls['expand'] == 1
+    assert spoken_len(plan.script) >= low
+    assert spoken_len(plan.script) <= high
+    assert sum(segment.end - segment.start for segment in plan.segments) > 90
 
 
 def test_alignment_trims_extends_and_holds_without_overlap():
@@ -80,7 +123,7 @@ def test_alignment_trims_extends_and_holds_without_overlap():
     ], 40)
     assert trimmed[0].play_end - trimmed[0].play_start == pytest.approx(3, abs=0.05)
     assert trimmed[0].pad == 0
-    assert trimmed[0].duck == pytest.approx(0.15)
+    assert trimmed[0].duck == pytest.approx(0)
     assert trimmed[1].duck == pytest.approx(1)
     assert trimmed[1].timeline_start == pytest.approx(trimmed[0].output_duration)
     assert trimmed[0].play_end <= trimmed[1].play_start + 0.05
@@ -98,16 +141,17 @@ def test_alignment_trims_extends_and_holds_without_overlap():
     assert held[0].speed <= 0.86
     assert held[0].pad > 0.5
     assert held[0].output_duration >= 4.8
-    assert held[0].duck == pytest.approx(0.18)
+    assert held[0].duck == pytest.approx(0)
 
 
 def test_mix_graph_ducks_voice_and_places_it_on_the_timeline():
     pieces = [
-        TimedPiece(0, 3, 1, 0.4, 3.4, 0, 0.15),
+        TimedPiece(0, 3, 1, 0.4, 3.4, 0, 0.0),
         TimedPiece(8, 12, 1, 0, 4, 3.4, 1),
     ]
     graph = compile_mix(pieces, has_source_audio=True, voice_inputs=[1, None])
-    assert 'volume=0.15' in graph
+    assert 'volume=0.00' in graph
+    assert 'volume=0.15' not in graph
     assert 'volume=1.00' in graph or 'volume=1.0' in graph
     assert 'tpad=stop_mode=clone' in graph
     assert 'adelay=' in graph
@@ -268,7 +312,7 @@ def test_narration_api_edits_script_then_renders(api):
     plan = client.get('/studio/p1/narration').json()
     assert plan['status'] == 'completed'
     assert '他终于把藏了很久的真相说了出来。' in plan['script']
-    assert plan['segments'][1]['audio_mode'] == 'original'
+    assert plan['segments'][1]['audio_mode'] == 'narration'
     edited = client.put('/studio/p1/narration', json={'segments': [
         {'id': plan['segments'][1]['id'], 'text': '', 'audio_mode': 'original'},
         {'id': plan['segments'][0]['id'], 'text': '先听这个结果，真相其实早就在抽屉里。', 'audio_mode': 'narration'},
@@ -295,6 +339,46 @@ def test_narration_api_edits_script_then_renders(api):
     assert client.get('/studio/p1/narration/subtitles.srt').status_code == 200
     rejected = client.post('/studio/p1/narration', json={'style': 'custom', 'target_duration': 60, 'order': 'chronological', 'voice': 'zh-CN-YunxiNeural', 'speed': 1})
     assert rejected.status_code == 422
+
+
+def test_story_cut_prepares_subtitles_without_clip_generation(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import store
+    from backend.services.studio.jobs_parts import pipeline
+    from backend.services.studio.models import ImportOptions
+
+    root = store.directory('story1')
+    raw = root / 'raw'
+    raw.mkdir(parents=True)
+    (raw / 'input.mp4').write_bytes(b'video')
+    store.write('story1', {
+        'analysis': {'status': 'running', 'phase': 'screening', 'run_id': 'run'},
+        'generation': {'auto_start': False, 'status': 'screening'},
+    })
+    calls = {'transcribe': 0, 'recommend': 0}
+
+    def transcribe(video, output_path=None, **kwargs):
+        calls['transcribe'] += 1
+        Path(output_path).write_text('1\n00:00:00,000 --> 00:00:02,000\n他说出真相。\n', encoding='utf-8')
+        return Path(output_path)
+
+    monkeypatch.setattr('backend.utils.speech_parts.routing.generate_subtitle_for_video', transcribe)
+    monkeypatch.setattr('backend.services.studio.readiness.require_transcription', lambda **kwargs: None)
+    monkeypatch.setattr('backend.services.studio.jobs.mark_project', lambda *args, **kwargs: None)
+    monkeypatch.setattr('backend.services.studio.planning.recommend', lambda *args, **kwargs: calls.__setitem__('recommend', calls['recommend'] + 1))
+    pipeline._inspect('story1', ImportOptions(story_cut=True, auto_start=False), None, None)
+    saved = store.read('story1')
+    assert calls['transcribe'] == 1
+    assert calls['recommend'] == 0
+    assert saved['analysis']['status'] == 'completed'
+    assert saved['analysis']['story_cut'] is True
+    assert saved['generation']['auto_start'] is False
+    assert saved['generation']['story_cut'] is True
+    assert (raw / 'input.srt').is_file()
+
+    calls['transcribe'] = 0
+    pipeline._prepare_story_subtitles('story1')
+    assert calls['transcribe'] == 0
 
 
 def test_request_rejects_unknown_fields():

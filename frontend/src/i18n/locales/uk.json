@@ -3085,5 +3085,7 @@
   "studio.narration.voice.yunjian": "Юньцзянь",
   "studio.narration.voice.xiaoyi": "Сяої",
   "studio.narration.voice.andrew": "Andrew",
-  "studio.narration.voice.aria": "Aria"
+  "studio.narration.voice.aria": "Aria",
+  "studio.import.story_cut": "Чорновик сюжету",
+  "studio.import.story_cut_hint": "Збирає сюжет і пише закадр. Кліпи самі не створюються."
 }

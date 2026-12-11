@@ -3085,5 +3085,7 @@
   "studio.narration.voice.yunjian": "युनजियान",
   "studio.narration.voice.xiaoyi": "शियाओयी",
   "studio.narration.voice.andrew": "Andrew",
-  "studio.narration.voice.aria": "Aria"
+  "studio.narration.voice.aria": "Aria",
+  "studio.import.story_cut": "कथा रफ कट",
+  "studio.import.story_cut_hint": "कथा सजाता है और कथन लिखता है। क्लिप अपने आप नहीं बनतीं।"
 }

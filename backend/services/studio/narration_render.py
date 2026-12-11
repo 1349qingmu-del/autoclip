@@ -20,7 +20,9 @@ logger = logging.getLogger(__name__)
 FPS = 30
 MIN_SPEED = 0.85
 FADE_SEC = 0.08
-DUCK = {'narration': 0.15, 'mixed': 0.18, 'original': 1.0}
+# Narration and mixed lines replace the source track. Original audio stays only
+# when the user explicitly marks a segment 原声.
+DUCK = {'narration': 0.0, 'mixed': 0.0, 'original': 1.0}
 
 
 @dataclass

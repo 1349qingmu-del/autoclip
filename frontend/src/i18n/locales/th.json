@@ -3085,5 +3085,7 @@
   "studio.narration.voice.yunjian": "หยุนเจียน",
   "studio.narration.voice.xiaoyi": "เสี่ยวอี",
   "studio.narration.voice.andrew": "Andrew",
-  "studio.narration.voice.aria": "Aria"
+  "studio.narration.voice.aria": "Aria",
+  "studio.import.story_cut": "ตัดหยาบตามเรื่อง",
+  "studio.import.story_cut_hint": "จัดเรื่องและเขียนเสียงบรรยาย ไม่ตัดคลิปอัตโนมัติ"
 }

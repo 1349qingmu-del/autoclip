@@ -3085,5 +3085,7 @@
   "studio.narration.voice.yunjian": "Yunjian",
   "studio.narration.voice.xiaoyi": "Xiaoyi",
   "studio.narration.voice.andrew": "Andrew",
-  "studio.narration.voice.aria": "Aria"
+  "studio.narration.voice.aria": "Aria",
+  "studio.import.story_cut": "Rough cut cerita",
+  "studio.import.story_cut_hint": "Susun cerita dan tulis narasi. Klip tidak dibuat otomatis."
 }

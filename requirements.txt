@@ -69,4 +69,4 @@ mcp==2.1.1
 sentry-sdk==2.69.2
 
 # Narration rough-cut voiceover. Edge TTS needs no API key; synthesis fails closed when offline.
-edge-tts==7.2.7
+edge-tts>=7.4.2

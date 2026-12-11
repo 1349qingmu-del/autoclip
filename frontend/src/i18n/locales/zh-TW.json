@@ -3085,5 +3085,7 @@
   "studio.narration.voice.yunjian": "雲健",
   "studio.narration.voice.xiaoyi": "曉伊",
   "studio.narration.voice.andrew": "Andrew",
-  "studio.narration.voice.aria": "Aria"
+  "studio.narration.voice.aria": "Aria",
+  "studio.import.story_cut": "劇情粗剪",
+  "studio.import.story_cut_hint": "只整理劇情並寫解說，不自動切片。"
 }

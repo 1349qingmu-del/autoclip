@@ -29,10 +29,14 @@ export default function StoryMapPanel({
   projectId,
   onSeek,
   onDraft,
+  preparing = false,
+  preparingLabel = '',
 }: {
   projectId: string
   onSeek?: (beat: StoryBeat) => void
   onDraft?: (draft: Draft) => void
+  preparing?: boolean
+  preparingLabel?: string
 }) {
   const [map, setMap] = useState<StoryMap | null>(null)
   const [loading, setLoading] = useState(true)
@@ -139,6 +143,7 @@ export default function StoryMapPanel({
 
   return (
     <div className="studio-story">
+      {preparing && <StatusDot tone="accent" label={preparingLabel || t('正在生成字幕')} />}
       <div className="studio-story-head">
         <div>
           <h3>{t('studio.story_map.title')}</h3>

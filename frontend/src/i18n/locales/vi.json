@@ -3085,5 +3085,7 @@
   "studio.narration.voice.yunjian": "Vân Kiện",
   "studio.narration.voice.xiaoyi": "Hiểu Y",
   "studio.narration.voice.andrew": "Andrew",
-  "studio.narration.voice.aria": "Aria"
+  "studio.narration.voice.aria": "Aria",
+  "studio.import.story_cut": "Nháp cốt truyện",
+  "studio.import.story_cut_hint": "Dựng cốt truyện và viết thuyết minh. Không tự cắt clip."
 }

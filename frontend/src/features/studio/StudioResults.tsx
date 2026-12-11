@@ -370,6 +370,8 @@ export default function StudioResults({ project, onReload }: { project: Project;
     <section className="studio-story-page">
       <StoryMapPanel
         projectId={project.id}
+        preparing={!!workspace.generation?.story_cut && workspace.analysis?.status === 'running'}
+        preparingLabel={workspace.analysis?.message || ''}
         onSeek={beat => setPreview({ id: beat.id, label: beat.summary, start: beat.start, end: beat.end, evidence: beat.key_quote })}
         onDraft={draft => navigate(`/project/${project.id}/studio/${draft.id}`)}
       />
