@@ -1077,14 +1077,15 @@ _SHORT_DIALOGUE = frozenset({
 
 
 def _is_broken_fragment(line: str) -> bool:
-    """我心打个…… is cut off. 什么？ and 行。 are dialogue and stay."""
+    """我心打个…… stops before a noun. 她走了…… and 我…… are speech, ellipsis and all."""
     raw = (line or '').strip()
     if not re.search(r'(……|\.{3}|…)\s*$', raw):
         return False
-    body = re.sub(r'[“”"「」『』]', '', re.sub(r'(……|\.{3}|…)+\s*$', '', raw)).strip('，,、 ')
+    body = re.sub(r'[“”"「」『』]', '', re.sub(r'(……|\.{2,}|…)+\s*$', '', raw)).strip('，,、 ')
     if not body or re.search(r'[。！？!?]', body) or body in _SHORT_DIALOGUE:
         return False
-    return spoken_len(body) <= 6
+    # An ellipsis only means the line is unfinished speech. Drop a cut-off measure, not a sentence.
+    return bool(re.search(r'(?:打|说|看|来|做|给|吃|喝|买|写|听|问)个$', body))
 
 
 def _drop_speech_lead_in(line: str) -> str:
@@ -1643,20 +1644,24 @@ def _is_character_dialogue_line(line: str) -> bool:
     return False
 
 
-def _line_tells_story_after_address(line: str) -> bool:
-    """从你现在的角度来看，我是一位慈爱的奶奶。 The address only opens the story."""
+def _story_after_address(line: str) -> str:
+    """The story after a leading 从你现在的角度来看， or 你提到的. Empty when there is none."""
     raw = (line or '').strip()
     if not raw or _is_character_aside(raw) or _is_character_dialogue_line(raw):
-        return False
-    if raw.endswith(('？', '?')):
-        return False
+        return ''
     for marker in _MODEL_CHAT_MARKERS:
-        if marker not in raw:
+        if not raw.startswith(marker):
             continue
-        rest = raw.split(marker, 1)[1].lstrip('，,：: ')
-        if spoken_len(rest) >= 8 and re.search(r'(是|我|她|他|女儿|母亲|奶奶|长辈|父亲)', rest):
-            return True
-    return False
+        rest = raw[len(marker):].lstrip('，,：:、 \t')
+        if not rest or rest.endswith(('？', '?')):
+            return ''
+        return rest
+    return ''
+
+
+def _line_tells_story_after_address(line: str) -> bool:
+    """从你现在的角度来看，她是个好人。 The address only opens the story, however short."""
+    return bool(_story_after_address(line))
 
 
 def _is_pure_model_chat_line(line: str) -> bool:
@@ -1679,8 +1684,21 @@ def _is_model_reply_line(line: str) -> bool:
 
 
 def _drop_pure_model_chat(text: str) -> str:
-    """Remove a model-to-user line wherever it sits. A story sentence stays."""
-    kept = [line for line in _content_lines(text) if not _is_pure_model_chat_line(line)]
+    """Drop a line that only addresses the user. Keep the story after a leading phrase."""
+    kept: list[str] = []
+    for line in _content_lines(text):
+        if _is_character_aside(line) or _is_character_dialogue_line(line):
+            kept.append(line)
+            continue
+        story = _story_after_address(line)
+        if story:
+            if _is_pure_model_chat_line(story):
+                continue
+            kept.append(story)
+            continue
+        if _is_pure_model_chat_line(line):
+            continue
+        kept.append(line)
     return '\n'.join(kept)
 
 

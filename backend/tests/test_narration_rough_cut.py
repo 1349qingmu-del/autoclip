@@ -1863,10 +1863,34 @@ def test_analysis_shape_parentheses_quotes_and_qian():
     assert profile_changed
     assert kept_profile.status == 'completed'
     profile_text = '\n'.join(segment.text for segment in kept_profile.segments)
-    assert '慈爱的奶奶' in profile_text and '抖抖' in profile_text
+    assert '从你现在的角度来看' not in profile_text and '你提到的' not in profile_text
+    assert '我是一个经历过风雨、见过世面的长辈，但也是一位慈爱的奶奶。' in profile_text
+    assert '“抖抖”是我孙女阿妍的女儿，她小小年纪就失去了母亲，由阿妍一手带大。' in profile_text
     assert '她把信收好了' in profile_text and '她转身走了' in profile_text
     assert '我们可以一起聊聊' not in profile_text
     assert len(kept_profile.segments) == 11
+    assert _prepare_draft(
+        '从你现在的角度来看，我是一个经历过风雨、见过世面的长辈，但也是一位慈爱的奶奶。', 800,
+    )[0] == '我是一个经历过风雨、见过世面的长辈，但也是一位慈爱的奶奶。'
+    assert _prepare_draft(
+        '你提到的“抖抖”是我孙女阿妍的女儿，她小小年纪就失去了母亲，由阿妍一手带大。', 800,
+    )[0] == '“抖抖”是我孙女阿妍的女儿，她小小年纪就失去了母亲，由阿妍一手带大。'
+    assert _prepare_draft('从你现在的角度来看，她是个好人。', 800)[0] == '她是个好人。'
+    assert _prepare_draft('她看着他，说：你提到的那个人是谁？', 800)[0] == '她看着他，说：你提到的那个人是谁？'
+    short_story = NarrationPlan(
+        status='completed',
+        script='从你现在的角度来看，她是个好人。',
+        message='解说方案已生成',
+        segments=[NarrationSegment(
+            id='n1', beat_id='r0', audio_mode='narration', text='从你现在的角度来看，她是个好人。',
+            start=0, end=2, play_start=0, play_end=2,
+        )],
+    )
+    kept_short, short_changed = _scrub_plan(short_story, simplified=False)
+    assert short_changed and kept_short.status == 'completed'
+    assert kept_short.segments[0].text == '她是个好人。'
+    for spoken_line in ('她走了……', '我不知道……', '我……', '你……', '我心疼她….'):
+        assert spoken_line in _prepare_draft(spoken_line, 800)[0]
     probe_lines = [
         '她看着他，说：你提到的那个人是谁？',
         '她把信收好了。',
