@@ -1000,6 +1000,51 @@ def test_script_labels_dates_and_emphasis_are_cleaned():
     assert spoken_len(ranked.script) > spoken_len(short_me)
 
 
+def test_chat_wrapping_openers_and_numbers_stay_in_the_narration():
+    from backend.services.studio.narration import _prepare_draft
+    wrapped = (
+        '上一稿的语气已经很好地传达了温情与感慨，但我们可以进一步润色，使语言更自然流畅。\n'
+        '以下是优化后的版本：\n'
+        '哎呀，我这老太婆，看着小院长大。\n'
+        '她后来自己找到了密码。\n'
+        '如果你希望语气更幽默、更严肃，或者更温馨，我也可以根据你的需求进行进一步调整。\n'
+        '希望这个版本更符合你的预期！\n'
+    )
+    cleaned = _prepare_draft(wrapped, 800)[0]
+    assert cleaned.startswith('哎呀，我这老太婆')
+    assert '上一稿' not in cleaned and '以下是优化' not in cleaned
+    assert '如果你希望' not in cleaned and '希望这个版本' not in cleaned
+    assert '她后来自己找到了密码' in cleaned
+    fenced = _prepare_draft('```text\n她回来了。\n```', 800)[0]
+    assert fenced == '她回来了。'
+    assert _prepare_draft('她笑了。\n微微一笑', 800)[0] == '她笑了。'
+    assert '微微一笑' not in _prepare_draft('好孩子。\n叹气\n点点头\n笑了笑', 800)[0]
+    kept = '\n'.join([
+        '注意：她其实早就知道了。',
+        '结果：她一分钱也没拿到。',
+        '问题来了：她为什么要回来？',
+        '没想到：她竟然是亲生女儿。',
+        '她说：「我回来了。」',
+        '原来：钥匙一直在抽屉里。',
+        '记住：不要再提这件事。',
+        '可是：她还是走了。',
+        '真相：两家并没有关系。',
+        '与此同时：雨停了。',
+        '旁白：她没有再说话。',
+        '第二天：她离开了家。',
+        '三年后：她成了当家。',
+        '3 个人走进了房间。',
+        '10 年后她回来了。',
+    ])
+    kept_text = _prepare_draft(kept, 800)[0]
+    for line in kept.splitlines():
+        assert line in kept_text
+    assert _prepare_draft('#1 她回来了。', 800)[0] == '她回来了。'
+    assert _prepare_draft('小院：我回来了。', 800, {'小院'})[0] == '我回来了。'
+    one_label = _prepare_draft('小院：我回来了。', 800)[0]
+    assert one_label == '小院：我回来了。'
+
+
 def test_request_rejects_unknown_fields():
     with pytest.raises(Exception):
         NarrationRequest(style='compact_recap', target_duration=60, order='chronological', voice='zh-CN-YunxiNeural', speed=1, extra=True)

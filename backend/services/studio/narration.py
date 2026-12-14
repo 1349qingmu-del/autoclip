@@ -730,10 +730,20 @@ _DIRECTION_HINTS = (
     '低声', '轻声', '停顿', '皱眉', '冷笑', '哽咽', '深吸', '摆手', '低头', '抬头', '闭眼',
     '凑近', '扶着', '拉着', '笑着', '不好意思', '开心', '小声',
 )
-# A name of 1–6 characters at the start of a line, then a colon: 我： / 小院： / 【旁白】：
+# A short token at the start of a line, then a colon. Most of these are narration, not speakers.
 _SPEAKER_LABEL = re.compile(
-    r'^(?:【[\u4e00-\u9fffA-Za-z]{1,6}】|「[\u4e00-\u9fffA-Za-z]{1,6}」|[\u4e00-\u9fffA-Za-z]{1,6})\s*[:：]\s*'
+    r'^(?:【([\u4e00-\u9fffA-Za-z]{1,6})】|「([\u4e00-\u9fffA-Za-z]{1,6})」|([\u4e00-\u9fffA-Za-z]{1,6}))\s*[:：]\s*'
 )
+_NARRATION_OPENERS = frozenset({
+    '注意', '结果', '问题来了', '没想到', '原来', '记住', '可是', '真相', '与此同时',
+    '旁白', '她说', '他说', '我说', '你说',
+})
+_LEAD_META = ('上一稿', '上一版', '以下是', '优化后的版本', '进一步润色', '进行润色')
+_TAIL_META = ('如果你希望', '希望这个版本', '如需', '以上就是', '需要我', '可以根据你的', '更符合你的预期')
+_BARE_ACTIONS = frozenset({
+    '微微一笑', '叹气', '点点头', '点头', '摇头', '笑了笑', '微笑', '一笑', '停顿',
+    '转身', '转身离开', '沉默', '顿了顿', '低头', '抬头', '冷笑', '苦笑',
+})
 # List indexes are a small N. or N、. A year like 2025.12 is not one.
 _LIST_MARKER = re.compile(r'^(?:[-•]|\*(?=\s)|(?<!\d)[1-9]\d{0,2}(?!\d)\s*[.、](?!\d)|（[1-9]\d?）)\s*')
 _ROLE_MARKERS = ('我这当', '我这老', '老太婆', '老娘', '老身', '本宫', '哀家', '小丫头')
@@ -802,9 +812,11 @@ def _strip_markdown(text: str) -> str:
     lines = []
     for line in (text or '').splitlines():
         stripped = _EMOJI.sub('', line).strip()
+        had_hash = bool(re.match(r'^\s*#{1,6}', stripped))
         stripped = re.sub(r'^\s*#{1,6}\s*', '', stripped)
-        # "#1 她回来了。" leaves a bare index after the hash is removed.
-        stripped = re.sub(r'^(?<!\d)[1-9]\d{0,2}(?!\d)\s+(?!\d)', '', stripped)
+        # Only a number left behind by "#1" is an index. "3 个人" and "10 年后" stay.
+        if had_hash:
+            stripped = re.sub(r'^(?<!\d)[1-9]\d{0,2}(?!\d)\s+', '', stripped)
         stripped = _LIST_MARKER.sub('', stripped)
         stripped = re.sub(r'\*\*([^*\n]+)\*\*', lambda match: '' if _is_direction(match.group(1)) else match.group(1), stripped)
         stripped = re.sub(r'__([^_\n]+)__', r'\1', stripped)
@@ -826,17 +838,70 @@ def _finalize_spoken(text: str) -> str:
     return cleaned.strip()
 
 
-def _speaker_label_count(text: str) -> int:
-    return sum(1 for line in (text or '').splitlines() if _SPEAKER_LABEL.match(line.strip()))
+def _label_parts(line: str) -> tuple[str, bool] | None:
+    """Return (name, bracketed) when a line opens with a short colon label."""
+    match = _SPEAKER_LABEL.match(line.strip())
+    if not match:
+        return None
+    bracketed = bool(match.group(1) or match.group(2))
+    name = match.group(1) or match.group(2) or match.group(3) or ''
+    return name, bracketed
 
 
-def _strip_speaker_labels(text: str) -> str:
-    lines = []
+def _blocked_opener(name: str) -> bool:
+    if name in _NARRATION_OPENERS:
+        return True
+    if re.fullmatch(r'第[一二三四五六七八九十百零〇0-9]+天', name):
+        return True
+    if re.fullmatch(r'.{1,5}后', name):
+        return True
+    return False
+
+
+def _script_format(text: str) -> bool:
+    """Several real speaker labels, ignoring narration openers such as 注意：."""
+    count = 0
     for line in (text or '').splitlines():
-        stripped = _SPEAKER_LABEL.sub('', line.strip())
-        if stripped:
-            lines.append(stripped)
-    return '\n'.join(lines)
+        parts = _label_parts(line)
+        if parts and not _blocked_opener(parts[0]):
+            count += 1
+    return count >= 2
+
+
+def _strip_speaker_labels(text: str, names: set[str] | None = None) -> tuple[str, int]:
+    """Drop script speakers. Keep 注意：/结果：/她说： and other narration openers."""
+    known = names or set()
+    several = _script_format(text)
+    kept: list[str] = []
+    removed = 0
+    for line in (text or '').splitlines():
+        stripped = line.strip()
+        parts = _label_parts(stripped)
+        if not parts:
+            if stripped:
+                kept.append(stripped)
+            continue
+        name, bracketed = parts
+        rest = _SPEAKER_LABEL.sub('', stripped, count=1)
+        parenthetical = bool(re.match(r'[（(]', rest))
+        drop = False
+        # 旁白： stays. 【旁白】： is a script cue and still goes.
+        if bracketed:
+            drop = True
+        elif not _blocked_opener(name):
+            if name in known:
+                drop = True
+            elif name in {'我', '你'} and parenthetical:
+                drop = True
+            elif several:
+                drop = True
+        if drop:
+            removed += 1
+            if rest:
+                kept.append(rest)
+        else:
+            kept.append(stripped)
+    return '\n'.join(kept), removed
 
 
 def _replace_asterisk_span(inner: str, *, whole_line: bool) -> str:
@@ -873,10 +938,51 @@ def _strip_stage_directions(text: str) -> str:
         stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
         stripped = re.sub(r'\(([^)\n]{0,40})\)', paren, stripped)
         stripped = stripped.strip()
+        if _is_bare_action_line(stripped):
+            continue
         if not re.search(r'[\u4e00-\u9fffA-Za-z0-9]', stripped):
             continue
         lines.append(stripped)
     return '\n'.join(lines)
+
+
+def _is_bare_action_line(line: str) -> bool:
+    """A line that is only a short action, with no sentence punctuation."""
+    text = (line or '').strip().strip('。！？!?')
+    if not text or spoken_len(text) > 6:
+        return False
+    if re.search(r'[。！？!?，,、：:；;]', line or ''):
+        return False
+    return text in _BARE_ACTIONS or _is_direction(text)
+
+
+def _is_lead_meta(line: str) -> bool:
+    text = line.strip().strip('`"“”「」')
+    if not text or text.startswith('```'):
+        return True
+    return any(key in text for key in _LEAD_META)
+
+
+def _is_tail_meta(line: str) -> bool:
+    text = line.strip().strip('`"“”「」')
+    if not text or text.startswith('```'):
+        return True
+    return any(key in text for key in _TAIL_META)
+
+
+def _strip_model_chat(text: str) -> str:
+    """Drop the model's own comments from the top and bottom, and wrapping fences."""
+    body = (text or '').strip()
+    body = re.sub(r'^```[^\n]*\n', '', body)
+    body = re.sub(r'\n```[^\n]*$', '', body)
+    if len(body) >= 2 and body[0] in '“"「' and body[-1] in '”"」' and '\n' in body:
+        body = body[1:-1].strip()
+    lines = body.split('\n')
+    while lines and (not lines[0].strip() or _is_lead_meta(lines[0])):
+        lines.pop(0)
+    while lines and (not lines[-1].strip() or _is_tail_meta(lines[-1])):
+        lines.pop()
+    return '\n'.join(lines).strip()
 
 
 def _near_duplicate(left: str, right: str) -> bool:
@@ -950,20 +1056,19 @@ def _trim_to_high(text: str, high: int) -> str:
     return ''.join(kept)
 
 
-def _prepare_draft(text: str, high: int) -> tuple[str, list[str], int, int]:
-    """Strip markdown, speaker labels and stage directions, then shorten from the end."""
+def _prepare_draft(text: str, high: int, names: set[str] | None = None) -> tuple[str, list[str], int, int]:
+    """Strip chat wrapping, markdown, real speaker labels and stage directions."""
     notes: list[str] = []
-    clipped = text or ''
+    clipped = _strip_model_chat(text or '')
     ceiling = max(high * 4, 800)
     if len(clipped) > ceiling:
         clipped = clipped[:ceiling]
     outlined = _outline_score(clipped)
-    script_labels = _speaker_label_count(clipped)
     marked = _strip_markdown(clipped)
     if marked != clipped.strip():
         notes.append('已去掉提纲符号')
         clipped = marked
-    spoken = _strip_speaker_labels(clipped)
+    spoken, script_labels = _strip_speaker_labels(clipped, names)
     if spoken != clipped.strip():
         clipped = spoken
     stripped = _strip_stage_directions(clipped)
@@ -1053,8 +1158,14 @@ def build_narration_plan(
     def problems_of(text: str) -> list[str]:
         return _commentary_problems(text, source_text, low, high, doc.rows)
 
+    character_names = {
+        person.name.strip()
+        for person in story.characters
+        if person.name and person.name.strip()
+    }
+
     def take(raw: str) -> tuple[str, list[str], list[str], int, int]:
-        text, notes, outline, script_labels = _prepare_draft(clean(raw), high)
+        text, notes, outline, script_labels = _prepare_draft(clean(raw), high, character_names)
         return text, problems_of(text), notes, outline, script_labels
 
     def rank(item: tuple[str, list[str], list[str], int, int]) -> tuple:
