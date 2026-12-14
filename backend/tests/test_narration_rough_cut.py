@@ -1449,6 +1449,60 @@ def test_actions_outlines_repeats_and_saved_plans():
     assert untouched.segments[3].text == '季稅央威大回来了。'
 
 
+def test_trailing_commentary_interjections_and_full_simplified_map():
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    from backend.services.studio.narration import NarrationPlan, NarrationSegment, _prepare_draft, _scrub_plan
+    assert to_simplified_zh('雪脈') == '雪脉'
+    assert to_simplified_zh('分亂') == '分乱'
+    notes = '\n'.join([
+        '她把这件事讲完了。',
+        '风格解析：',
+        '这段文字保留了原有的戏剧性和人物语气，但通过调整语序、增强语气词和逻辑连贯性，使表达更自然、更有画面感。',
+        '整体风格偏向于豪门争斗、家族权力结构的叙述，适合用于小说、剧本或影视对白的改编。',
+        '如需进一步扩展或细化人物关系，也可以继续补充情节发展。',
+        '需要我帮您继续润色或扩展吗？',
+    ])
+    cleaned = _prepare_draft(notes, 800)[0]
+    assert cleaned == '她把这件事讲完了。'
+    leftover = '\n'.join([
+        '她把信收好。',
+        '情感更细腻：在描述小院的处境时，加入“让人怜惜”等词汇，增强情感表达。',
+        '逻辑更清晰：将“你大哥跟柔学姐结婚”重复的部分进行合并，避免重复，使表达更简洁。',
+        '：使用“我看”“多好啊”等口语化表达，增强对话的亲和力。',
+        '如果你有特定的风格偏好（如更正式、更文艺、更口语化），我也可以进一步调整。',
+    ])
+    assert _prepare_draft(leftover, 800)[0] == '她把信收好。'
+    for line in (
+        '看 她回来了。',
+        '走 我们回家。',
+        '停 别动。',
+        '好 我知道了。',
+        '来 坐下说。',
+        '是 我明白。',
+        '不 我不要。',
+        '喂 你是谁。',
+    ):
+        assert _prepare_draft(line, 800)[0] == line
+    remembered = _prepare_draft('我记住了。\n好了。\n我记住了。', 800)[0]
+    assert remembered.count('我记住了') == 2
+    assert '好了' in remembered
+    segments = [
+        NarrationSegment(id='n1', beat_id='r0', audio_mode='narration', text='她把这件事讲完了。', start=0, end=2, play_start=0, play_end=2),
+        NarrationSegment(id='n2', beat_id='r1', audio_mode='narration', text='雪脈边的人分亂了。', start=2, end=4, play_start=2, play_end=4),
+        NarrationSegment(id='n3', beat_id='r2', audio_mode='narration', text='风格解析：', start=4, end=5, play_start=4, play_end=5),
+        NarrationSegment(id='n4', beat_id='r3', audio_mode='narration', text='这段文字保留了原有的戏剧性，使表达更自然。', start=5, end=6, play_start=5, play_end=6),
+        NarrationSegment(id='n5', beat_id='r4', audio_mode='narration', text='情感更细腻：在描述小院的处境时，增强情感表达。', start=6, end=7, play_start=6, play_end=7),
+        NarrationSegment(id='n6', beat_id='r5', audio_mode='narration', text='：使用“我看”等口语化表达，增强对话的亲和力。', start=7, end=8, play_start=7, play_end=8),
+        NarrationSegment(id='n7', beat_id='r6', audio_mode='narration', text='如果你有特定的风格偏好，我也可以进一步调整。', start=8, end=9, play_start=8, play_end=9),
+    ]
+    plan = NarrationPlan(status='completed', script='她把这件事讲完了。', segments=segments, message='解说方案已生成')
+    scrubbed, changed = _scrub_plan(plan, simplified=True)
+    assert changed
+    joined = '\n'.join(segment.text for segment in scrubbed.segments)
+    assert joined == '她把这件事讲完了。\n雪脉边的人分乱了。'
+    assert '风格解析' not in joined and '这段文字' not in joined and '情感更细腻' not in joined
+
+
 def test_request_rejects_unknown_fields():
     with pytest.raises(Exception):
         NarrationRequest(style='compact_recap', target_duration=60, order='chronological', voice='zh-CN-YunxiNeural', speed=1, extra=True)

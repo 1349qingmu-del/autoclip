@@ -1086,7 +1086,6 @@ def _strip_stage_directions(text: str) -> str:
     lines = []
     for line in (text or '').splitlines():
         stripped = _strip_asterisks(line.strip())
-        stripped = re.sub(r'^(?!她|他|我|你)[\u4e00-\u9fff][ \u3000]+', '', stripped)
         stripped = _strip_leading_action(stripped)
         stripped = re.sub(r'【([^】\n]{0,40})】\s*[:：﹕∶]?', bracket, stripped)
         stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
@@ -1316,7 +1315,11 @@ def _drop_repeated_sentences(text: str) -> tuple[str, int]:
     for piece in _sentences(text):
         key = _norm_sentence(piece)
         if len(key) < 8:
-            if len(key) >= 4 and key in keys:
+            # 好了，我们继续吧 repeats even with other lines between them.
+            # 我记住了。\n好了。\n我记住了。 keeps both, because they are not adjacent.
+            filler = key == '好了我们继续吧'
+            adjacent = bool(keys) and keys[-1] == key
+            if (filler and key in keys) or (adjacent and len(key) >= 2):
                 removed += 1
                 continue
             kept.append(piece)
@@ -1428,6 +1431,51 @@ def _is_meta_heading_line(line: str) -> bool:
     return any(word in label for word in _META_LABEL_WORDS)
 
 
+def _is_commentary_line(line: str) -> bool:
+    """The model talking about the writing, not a line of the story."""
+    raw = (line or '').strip().strip('「」『』“”"')
+    if not raw:
+        return False
+    if raw[:1] in '：:':
+        return True
+    if raw.startswith(('语言更', '情感更', '逻辑更')):
+        return True
+    if any(phrase in raw for phrase in ('这段文字', '整体风格', '适合用于', '使表达更')):
+        return True
+    if '增强' in raw and '表达' in raw:
+        return True
+    if re.search(r'需要我帮您.+吗', raw) or '如需进一步' in raw:
+        return True
+    if '如果你有特定的' in raw and '我也可以' in raw:
+        return True
+    if '如果你' in raw and '我也可以' in raw and any(word in raw for word in ('风格', '版本', '调整', '修改', '润色', '改写')):
+        return True
+    return False
+
+
+def _is_short_colon_heading(line: str) -> bool:
+    """风格解析： immediately before a notes block. A story sentence stays."""
+    raw = (line or '').strip().strip('「」『』“”"')
+    if not raw or re.search(r'[。！？!?]', raw) or not re.search(r'[:：﹕∶]\s*$', raw):
+        return False
+    label = re.split(r'[:：﹕∶]', raw, maxsplit=1)[0].strip()
+    return 1 <= spoken_len(label) <= 12
+
+
+def _trailing_commentary_at(lines: list[str]) -> int | None:
+    """Start of a notes suffix. Narration after the notes is not cut."""
+    index = len(lines) - 1
+    saw = False
+    while index >= 0 and _is_commentary_line(lines[index]):
+        saw = True
+        index -= 1
+    if not saw:
+        return None
+    if index >= 0 and (_is_short_colon_heading(lines[index]) or _is_meta_heading_line(lines[index])):
+        index -= 1
+    return index + 1
+
+
 def _is_note_item(line: str) -> bool:
     """A line that belongs in a notes block, not a narration sentence."""
     raw = (line or '').strip()
@@ -1446,10 +1494,13 @@ def _is_note_item(line: str) -> bool:
 
 def _trailing_notes_at(lines: list[str]) -> int | None:
     """Index where a notes block starts, when every line after it is also a note."""
+    commentary = _trailing_commentary_at(lines)
     for index, line in enumerate(lines):
         if _is_meta_heading_line(line) and all(_is_note_item(item) for item in lines[index + 1:]):
-            return index
-    return None
+            if commentary is None or index < commentary:
+                return index
+            return commentary
+    return commentary
 
 
 def _has_structural_junk(text: str) -> bool:
@@ -1888,11 +1939,23 @@ def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan
     if (plan.message or '') == '解说已更新':
         return plan, False
     changed = False
-    kept: list[NarrationSegment] = []
+    cleaned_segments: list[tuple[NarrationSegment, str]] = []
     for segment in plan.segments:
         text = _scrub_segment_text(segment.text, simplified=simplified)
         if text != segment.text:
             changed = True
+        cleaned_segments.append((segment, text))
+    end = len(cleaned_segments)
+    while end > 0 and not cleaned_segments[end - 1][1].strip() and cleaned_segments[end - 1][0].audio_mode != 'original':
+        end -= 1
+        changed = True
+    if end < len(cleaned_segments) and end > 0:
+        heading = _content_lines(cleaned_segments[end - 1][1])
+        if len(heading) == 1 and (_is_short_colon_heading(heading[0]) or _is_meta_heading_line(heading[0])):
+            end -= 1
+            changed = True
+    kept: list[NarrationSegment] = []
+    for segment, text in cleaned_segments[:end]:
         if not text.strip() and segment.audio_mode != 'original':
             changed = True
             continue
