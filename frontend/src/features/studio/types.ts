@@ -115,6 +115,7 @@ export interface NarrationPlan {
   blur_applied_height?: number
   blur_source?: '' | 'detected' | 'fallback' | 'manual' | 'off'
   blur_message?: string
+  quality_warning?: boolean
 }
 /** Index of the track point covering `time` (absolute seconds), or -1 without a track. */
 export function shotIndexAt(scene: Scene | undefined, time: number): number {

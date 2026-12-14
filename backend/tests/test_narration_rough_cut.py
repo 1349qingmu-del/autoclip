@@ -673,6 +673,123 @@ def test_empty_fallback_is_retried_inside_the_job(tmp_path, monkeypatch):
     assert not failed.get('segments')
 
 
+def _until(sentence: str, count: int) -> str:
+    from backend.services.studio.narration import spoken_len
+    parts: list[str] = []
+    number = 0
+    while spoken_len(''.join(parts)) < count:
+        number += 1
+        parts.append(sentence.format(n=number))
+        if number > 80:
+            break
+    return ''.join(parts)
+
+
+def test_soft_checks_keep_a_usable_plan_and_empty_output_still_fails():
+    from backend.services.studio.narration import (
+        NARRATION_LLM_TIMEOUT_SEC,
+        _ask_llm,
+        narration_token_cap,
+        spoken_bounds,
+        spoken_len,
+        subtitle_overlap,
+    )
+    from backend.core.llm_providers_parts.http_and_guards import current_llm_call_timeout
+
+    low, high = spoken_bounds(90, 1.2)
+    assert (low, high) == (421, 508)
+    entries = [
+        {'start': i * 4, 'end': i * 4 + 3, 'text': '甲乙丙丁戊己庚辛壬癸'}
+        for i in range(4)
+    ] + [
+        {'start': 40, 'end': 48, 'text': '密码是她自己设计的'},
+        {'start': 48, 'end': 56, 'text': '两家并没有关系'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=40, end=56, start_row=4, end_row=5, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=56)
+    from backend.services.studio.narration import _cut_spoken
+    short = _cut_spoken(_until('第{n}次核对密码，仍是她自己做的，两家没有关系。', 430), 416)
+    assert low - 40 <= spoken_len(short) < low
+    long = _until('第{n}次核对密码，仍是她自己做的，两家没有关系。', 868)
+    assert spoken_len(long) >= 868
+    line = '密码被打开以后，大家才知道那是她自己做的，两家也并没有关系。'
+    repeated = line + line + _until('再看第{n}遍，密码还是她自己做的，两家没有关系。', 200)
+
+    def plan_for(text: str):
+        calls = {'n': 0}
+
+        def llm(_prompt: str) -> str:
+            calls['n'] += 1
+            return text
+
+        plan = build_narration_plan(story, entries, llm=llm, target_duration=90, speed=1.2, language='zh')
+        return plan, calls['n']
+
+    saved, calls = plan_for(short)
+    assert calls <= 6
+    assert calls == 2
+    assert saved.plan_source == 'llm'
+    assert saved.quality_warning is True
+    assert saved.status == 'completed'
+    assert '没完全达标' in saved.message
+    assert '只有' in saved.message or '漏了开头' in saved.message
+    assert saved.script.strip()
+    assert saved.segments and saved.segments[0].text.strip()
+    assert spoken_len(saved.script) >= int(low * 0.3)
+
+    saved, calls = plan_for(long)
+    assert calls <= 6
+    assert saved.plan_source == 'llm'
+    assert saved.quality_warning is True
+    assert '没完全达标' in saved.message
+    assert spoken_len(saved.script) <= high
+    assert spoken_len(saved.script) >= int(low * 0.3)
+    assert saved.segments and all(segment.text.strip() for segment in saved.segments)
+
+    saved, calls = plan_for(repeated)
+    assert calls <= 6
+    assert saved.plan_source == 'llm'
+    assert saved.quality_warning is True
+    assert '没完全达标' in saved.message
+    assert saved.script.count('大家才知道那是她自己做的') == 1
+    assert saved.script.strip()
+    assert saved.segments
+
+    empty = build_narration_plan(story, entries, llm=lambda _prompt: '', target_duration=90, speed=1.2)
+    assert empty.plan_source == 'fallback'
+    assert empty.quality_warning is False
+    assert empty.script == ''
+    assert '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。' in empty.message
+
+    copied = '。'.join(item['text'] for item in entries) + '。'
+    assert subtitle_overlap(copied, '\n'.join(item['text'] for item in entries)) > 0.90
+    copied_plan = build_narration_plan(story, entries, llm=lambda _prompt: copied, target_duration=90, speed=1.2)
+    assert copied_plan.plan_source == 'fallback'
+    assert '不是成品解说' in copied_plan.message
+
+    seen: dict = {}
+
+    def fake_default(prompt: str, **kwargs):
+        seen['kwargs'] = kwargs
+        seen['timeout'] = current_llm_call_timeout()
+        return 'ok'
+
+    from backend.services.studio import narration as narration_mod
+    original_llm = narration_mod.default_llm
+    narration_mod.default_llm = fake_default
+    try:
+        assert _ask_llm(narration_mod.default_llm, 'hi', high=508) == 'ok'
+    finally:
+        narration_mod.default_llm = original_llm
+    assert seen['kwargs']['max_tokens'] == narration_token_cap(508) == 508 * 3
+    assert seen['kwargs']['max_retries'] == 0
+    assert seen['timeout'] == NARRATION_LLM_TIMEOUT_SEC
+    assert NARRATION_LLM_TIMEOUT_SEC <= 180
+
+
 def test_request_rejects_unknown_fields():
     with pytest.raises(Exception):
         NarrationRequest(style='compact_recap', target_duration=60, order='chronological', voice='zh-CN-YunxiNeural', speed=1, extra=True)

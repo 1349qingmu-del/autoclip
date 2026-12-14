@@ -85,9 +85,9 @@ class StoryMap(BaseModel):
     updated_at: str = ''
 
 
-def default_llm(prompt: str) -> str:
+def default_llm(prompt: str, **kwargs) -> str:
     from backend.core.llm_manager import get_llm_manager
-    return get_llm_manager().call_with_retry(prompt)
+    return get_llm_manager().call_with_retry(prompt, **kwargs)
 
 
 def load_entries(project_id: str) -> list[dict[str, Any]]:

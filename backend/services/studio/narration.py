@@ -142,6 +142,7 @@ class NarrationPlan(BaseModel):
     blur_applied_height: float = Field(default=0, ge=0, le=1)
     blur_source: Literal['', 'detected', 'fallback', 'manual', 'off'] = ''
     blur_message: str = ''
+    quality_warning: bool = False
     updated_at: str = ''
 
 _BLUR_KEYS = ('blur_subtitles', 'blur_custom', 'blur_top', 'blur_height')
@@ -687,6 +688,127 @@ def _align_segments(script: str, rows, ranges: list[tuple[int, int]] | None = No
     return segments
 
 
+# One write, up to two rewrites, then one alignment call. That stays inside the
+# previous write + two rewrites + fact check + compress + alignment budget.
+_MAX_REWRITES = 2
+# A 500-character reply from qwen3:8b should finish well inside this. The old
+# client timeout was 10 minutes, which is how an 80k-character runaway happened.
+NARRATION_LLM_TIMEOUT_SEC = 180
+_SOFT_WARNING = (
+    '本地模型写的解说没完全达标（原因：{reasons}），已先用最接近的一版，可以手动修改或换更强的模型重新生成。'
+)
+
+
+def narration_token_cap(high: int) -> int:
+    """About three tokens per allowed character, so a reply cannot run away past the length window."""
+    return max(256, int(high) * 3)
+
+
+def _ask_llm(caller, prompt: str, *, high: int) -> str:
+    if caller is not default_llm:
+        return str(caller(prompt) or '')
+    from backend.core.llm_providers_parts.http_and_guards import llm_call_timeout
+    cap = narration_token_cap(high)
+    try:
+        with llm_call_timeout(NARRATION_LLM_TIMEOUT_SEC):
+            try:
+                return str(default_llm(prompt, max_tokens=cap, max_retries=0) or '')
+            except TypeError:
+                # Tests replace default_llm with a one-argument fake.
+                return str(default_llm(prompt) or '')
+    except Exception as exc:  # noqa: BLE001 - a timed-out or rejected call is an empty attempt
+        logger.warning('narration llm call failed (%s)', type(exc).__name__)
+        return ''
+
+
+def _drop_repeated_sentences(text: str) -> str:
+    seen: set[str] = set()
+    kept: list[str] = []
+    for piece in _sentences(text):
+        key = _norm_sentence(piece)
+        if len(key) >= 8 and key in seen:
+            continue
+        if len(key) >= 8:
+            seen.add(key)
+        kept.append(piece)
+    return ''.join(kept)
+
+
+def _cut_spoken(text: str, limit: int) -> str:
+    out: list[str] = []
+    count = 0
+    for char in text:
+        if not char.isspace():
+            if count >= limit:
+                break
+            count += 1
+        out.append(char)
+    body = ''.join(out).rstrip('，,、 ')
+    if body and body[-1] not in '。！？!?':
+        body += '。'
+    return body
+
+
+def _trim_to_high(text: str, high: int) -> str:
+    if spoken_len(text) <= high:
+        return text
+    kept: list[str] = []
+    total = 0
+    for piece in _sentences(text):
+        count = spoken_len(piece)
+        if total + count > high:
+            if not kept:
+                kept.append(_cut_spoken(piece, high))
+            break
+        kept.append(piece)
+        total += count
+    return ''.join(kept)
+
+
+def _prepare_draft(text: str, high: int) -> tuple[str, list[str]]:
+    """Drop exact repeated sentences and cut a too-long draft on sentence boundaries."""
+    notes: list[str] = []
+    clipped = text or ''
+    ceiling = max(high * 4, 800)
+    if len(clipped) > ceiling:
+        clipped = clipped[:ceiling]
+    if _has_repeated_sentence(clipped):
+        clipped = _drop_repeated_sentences(clipped)
+        notes.append('同一句反复出现，已去掉重复')
+    before = spoken_len(clipped)
+    trimmed = _trim_to_high(clipped, high)
+    if spoken_len(trimmed) < before:
+        notes.append(f'有 {before} 个字，超过 {high}，已按句子截短')
+    return trimmed, notes
+
+
+def _soft_problem(item: str) -> bool:
+    return item.startswith('只有') or item == '漏了开头'
+
+
+def _draft_usable(text: str, source: str, low: int) -> bool:
+    if not (text or '').strip() or _is_meta(text):
+        return False
+    if spoken_len(text) < max(12, int(low * 0.3)):
+        return False
+    if subtitle_overlap(text, source) > 0.90:
+        return False
+    return True
+
+
+def _should_expand(text: str, problems: list[str], low: int) -> bool:
+    severe = [item for item in problems if not _soft_problem(item)]
+    return not severe and 12 <= spoken_len(text) < int(low * 0.85)
+
+
+def _should_retry(text: str, problems: list[str], source: str, low: int) -> bool:
+    if not _draft_usable(text, source, low):
+        return True
+    if _should_expand(text, problems, low):
+        return True
+    return any(not _soft_problem(item) for item in problems)
+
+
 def build_narration_plan(
     story: StoryMap,
     entries: list[dict[str, Any]] | None,
@@ -726,52 +848,74 @@ def build_narration_plan(
     def problems_of(text: str) -> list[str]:
         return _commentary_problems(text, source_text, low, high, doc.rows)
 
-    def unacceptable(text: str) -> bool:
-        problems = problems_of(text)
-        marks = ('没有写成解说', '大半是字幕', '大半对不上字幕', '写进了别的故事', '同一句反复', '漏了开头', '空话', '没有钩子')
-        return (not text) or any(any(item.startswith(mark) for mark in marks) for item in problems)
+    def take(raw: str) -> tuple[str, list[str], list[str]]:
+        text, notes = _prepare_draft(clean(raw), high)
+        return text, problems_of(text), notes
+
+    def rank(item: tuple[str, list[str], list[str]]) -> tuple:
+        text, problems, notes = item
+        length = spoken_len(text)
+        if length < low:
+            distance = low - length
+        elif length > high:
+            distance = length - high
+        else:
+            distance = 0
+        severe = [problem for problem in problems if not _soft_problem(problem)]
+        stitched = subtitle_overlap(text, source_text) >= 0.62
+        return (len(severe), stitched, distance, len(problems) + len(notes))
 
     script = ''
+    quality_warning = False
     try:
-        script = clean(caller(_write_prompt(block, style, style_prompt, low, high, simplified=simplified)))
+        attempts: list[tuple[str, list[str], list[str]]] = []
+        current = take(_ask_llm(
+            caller, _write_prompt(block, style, style_prompt, low, high, simplified=simplified), high=high,
+        ))
+        attempts.append(current)
         rewrites = 0
-        while script is not None and (unacceptable(script) or (script and (spoken_len(script) < low or spoken_len(script) > high))):
-            if rewrites >= 2:
-                break
+        while rewrites < _MAX_REWRITES and _should_retry(current[0], current[1], source_text, low):
             rewrites += 1
-            problems = problems_of(script)
-            logger.info('narration plan path=llm-rewrite n=%s problems=%s', rewrites, '；'.join(problems))
-            only_short = bool(problems) and all(item.startswith('只有') for item in problems)
-            if only_short:
-                nxt = clean(caller(_expand_prompt(script, block, low, high, simplified=simplified)))
-            else:
-                nxt = clean(caller(_rewrite_prompt(script, problems, block, low, high, simplified=simplified)))
-            if nxt and not _is_meta(nxt):
-                script = nxt
-            else:
+            logger.info('narration plan path=llm-rewrite n=%s problems=%s', rewrites, '；'.join(current[1] + current[2]))
+            prompt = (
+                _expand_prompt(current[0], block, low, high, simplified=simplified)
+                if _should_expand(current[0], current[1], low)
+                else _rewrite_prompt(current[0], current[1] or current[2] or ['不像解说'], block, low, high, simplified=simplified)
+            )
+            nxt = take(_ask_llm(caller, prompt, high=high))
+            if not nxt[0] or _is_meta(nxt[0]):
                 break
-        if unacceptable(script):
+            current = nxt
+            attempts.append(current)
+        usable = [item for item in attempts if _draft_usable(item[0], source_text, low)]
+        if not usable:
             raise ValueError('unusable narration')
-        checked = clean(caller(_fact_prompt(script, block, low, high, simplified=simplified)))
-        if checked and not _is_meta(checked) and not unacceptable(checked):
-            if low <= spoken_len(checked) <= high or subtitle_overlap(checked, source_text) <= subtitle_overlap(script, source_text):
-                script = checked
-        if spoken_len(script) > high:
-            logger.info('narration plan path=llm-compress chars=%s high=%s', spoken_len(script), high)
-            shorter = clean(caller(_rewrite_prompt(script, [f'有 {spoken_len(script)} 个字，超过 {high}，需要压短'], block, low, high, simplified=simplified)))
-            if shorter and not unacceptable(shorter) and spoken_len(shorter) <= spoken_len(script):
-                script = shorter
-        if unacceptable(script) or spoken_len(script) > int(high * 1.15):
-            raise ValueError('narration still not commentary')
-        logger.info('narration plan path=%s chars=%s', 'llm-rewrite' if rewrites else 'llm', spoken_len(script))
+        script, problems, notes = min(usable, key=rank)
+        reasons = problems + [note for note in notes if note not in problems]
+        if reasons:
+            quality_warning = True
+            notice = _SOFT_WARNING.format(reasons='；'.join(reasons)[:160])
+        logger.info(
+            'narration plan path=%s chars=%s warning=%s',
+            'llm-rewrite' if rewrites else 'llm', spoken_len(script), quality_warning,
+        )
         sentences = _sentences(script)
-        ranges = _parse_ranges(caller(_map_prompt(sentences, block)), len(sentences), len(doc.rows))
+        try:
+            ranges = _parse_ranges(
+                _ask_llm(caller, _map_prompt(sentences, block), high=high),
+                len(sentences),
+                len(doc.rows),
+            )
+        except Exception as exc:  # noqa: BLE001 - alignment can fall back to even slices
+            logger.info('narration line map skipped (%s)', type(exc).__name__)
+            ranges = None
         segments = _align_segments(script, doc.rows, ranges)
         if not segments:
             raise ValueError('narration could not be aligned')
     except Exception as exc:  # noqa: BLE001 - a failed model must not look like a finished recap
         logger.warning('narration plan path=fallback reason=%s', type(exc).__name__)
         plan_source = 'fallback'
+        quality_warning = False
         notice = '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。'
         script = ''
         segments = [NarrationSegment(
@@ -783,10 +927,6 @@ def build_narration_plan(
     if simplified:
         title = to_simplified_zh(title)
         script = to_simplified_zh(script)
-    if plan_source == 'llm' and spoken_len(script) < low:
-        notice = f'解说只有 {spoken_len(script)} 个字，按目标时长还偏短，可以再生成一次。'
-    elif plan_source == 'llm' and spoken_len(script) > high:
-        notice = f'解说有 {spoken_len(script)} 个字，比目标时长长，可以再生成一次。'
     plan = NarrationPlan(
         status='completed',
         style=style,  # type: ignore[arg-type]
@@ -799,6 +939,7 @@ def build_narration_plan(
         script=script,
         plan_source=plan_source,
         message=notice,
+        quality_warning=quality_warning,
         segments=segments,
     )
     return _with_preview_timeline(plan, float(doc.rows[-1].end))
@@ -1051,6 +1192,7 @@ def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
         'error': '',
         'progress': 100,
         'message': '解说已更新',
+        'quality_warning': False,
         **blur,
     })
     plan = _with_preview_timeline(plan, _source_duration(project_id) or None)

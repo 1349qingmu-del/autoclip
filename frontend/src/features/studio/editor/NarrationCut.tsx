@@ -222,6 +222,9 @@ export default function NarrationCut({
         </div>
       )}
       {plan?.status === 'failed' && plan.error && <div className="ac-empty"><b>{t('studio.narration.failed')}</b>{plan.error}</div>}
+      {!!plan?.quality_warning && !!plan.message && plan.status !== 'failed' && (
+        <p className="studio-muted" role="status">{plan.message}</p>
+      )}
       {error && <p className="studio-error" role="alert">{error}</p>}
       {!!edits.length && !working && (
         <>
