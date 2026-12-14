@@ -823,9 +823,6 @@ def _outline_score(text: str) -> int:
             score += 1
         if raw.count('可能') >= 2:
             score += 2
-    analysis = raw.count('似乎') + raw.count('可能是') + raw.count('暗示')
-    if analysis >= 2:
-        score += 4
     if _is_analysis_draft(raw):
         score += 4
     return score
@@ -1074,7 +1071,7 @@ def _strip_asterisks(line: str) -> str:
     return re.sub(r'[*＊]{1,2}([^*＊\n]{1,120})[*＊]{1,2}', repl, line)
 
 
-def _strip_stage_directions(text: str) -> str:
+def _strip_stage_directions(text: str, *, unwrap_quotes: bool = False) -> str:
     """Drop role-play stage directions so they are never shown or spoken."""
     def paren(match: re.Match) -> str:
         return '' if _is_short_paren_direction(match.group(1)) else match.group(0)
@@ -1090,7 +1087,8 @@ def _strip_stage_directions(text: str) -> str:
         stripped = _strip_asterisks(line.strip())
         stripped = _strip_leading_action(stripped)
         stripped = _rewrite_parentheses(stripped)
-        stripped = _unwrap_line_quotes(stripped)
+        if unwrap_quotes:
+            stripped = _unwrap_line_quotes(stripped)
         stripped = re.sub(r'【([^】\n]{0,40})】\s*[:：﹕∶]?', bracket, stripped)
         stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
         stripped = re.sub(r'\(([^)\n]{0,40})\)', paren, stripped)
@@ -1123,7 +1121,7 @@ def _is_stage_parenthetical(inner: str) -> bool:
         return False
     if any(word in text for word in ('镜头', '画外', '眼神', '语气')):
         return True
-    if re.match(r'^我', text) and re.search(r'(叹|看向|转过|转头|说道|感慨|笑|点头|摇头|站起|坐回|拿起)', text):
+    if re.match(r'^我', text) and re.search(r'(叹|看着|看向|转过|转头|说道|感慨|笑|点头|摇头|站起|坐回|拿起)', text):
         return True
     if _is_short_paren_direction(text):
         return True
@@ -1511,6 +1509,8 @@ def _is_outline_heading_line(line: str) -> bool:
     raw = (line or '').strip().strip('「」『』“”"')
     if not raw or re.search(r'[。！？!?]', raw):
         return False
+    if spoken_len(raw) <= 8 and raw.endswith(('角色', '概述')):
+        return True
     if re.search(r'(梳理|概述)\s*[:：]?\s*$', raw) and spoken_len(raw) <= 24:
         return True
     if re.search(r'分析\s*[:：]\s*$', raw) and spoken_len(raw) <= 24:
@@ -1546,6 +1546,21 @@ def _is_analysis_draft(text: str) -> bool:
     if headings >= 1 and (about >= 1 or speculative >= 1):
         return True
     return about >= 1 and speculative >= 1
+
+
+_MODEL_CHAT_MARKERS = (
+    '从你现在的角度来看', '从您现在的角度来看',
+    '你提到的', '您提到的', '根据你提供的', '根据您提供的',
+)
+
+
+def _is_model_chat_draft(text: str) -> bool:
+    """The model answering the user. The same words inside a later spoken line stay."""
+    lines = _content_lines(text)
+    if not lines:
+        return False
+    opening = lines[0]
+    return any(marker in opening for marker in _MODEL_CHAT_MARKERS)
 
 
 def _starts_with_analysis(text: str) -> bool:
@@ -1585,7 +1600,9 @@ def _is_commentary_line(line: str) -> bool:
         return True
     if raw[:1] in '：:' and any(word in raw for word in ('表达', '口语', '词汇', '润色', '原文')):
         return True
-    if '如果你有特定的' in raw and any(word in raw for word in ('我也可以', '我可以进一步', '调整')):
+    if ('如果你有特定的' in raw or '如果你有特定' in raw) and any(
+        word in raw for word in ('语气要求', '风格或语气', '风格要求', '我也可以', '我可以进一步', '调整', '润色', '扩展')
+    ):
         return True
     if '如果您希望' in raw and '我也可以' in raw:
         return True
@@ -1725,7 +1742,7 @@ def _clean_units(text: str) -> str:
     kept: list[str] = []
     changed = False
     for sentence in sentences:
-        cleaned = _strip_stage_directions(_strip_structural_lines(sentence)).strip()
+        cleaned = _strip_stage_directions(_strip_structural_lines(sentence), unwrap_quotes=False).strip()
         if cleaned != sentence.strip():
             changed = True
         if cleaned:
@@ -1759,7 +1776,7 @@ def _prepare_draft(
     spoken, script_labels = _strip_speaker_labels(clipped, names, source)
     if script_labels:
         clipped = spoken
-    stripped = _strip_stage_directions(clipped)
+    stripped = _strip_stage_directions(clipped, unwrap_quotes=True)
     if _compact(stripped) != _compact(clipped):
         notes.append('已去掉动作提示')
         clipped = stripped
@@ -1870,9 +1887,10 @@ def build_narration_plan(
         stitched = subtitle_overlap(text, source_text) >= 0.62
         far_short = length < int(low * 0.5) and (_roleplay_score(text) > 0 or text.count('我') >= 2)
         repeats = 1 if any(note.startswith('有重复') for note in notes) else 0
-        # Format junk, then an outline, loses to any spoken narration.
+        # Format junk, then model chat or analysis, loses to any spoken narration.
         return (
             1 if junk else 0,
+            1 if _is_model_chat_draft(text) or _is_analysis_draft(text) else 0,
             1 if outline >= 4 else 0,
             len(severe),
             _commentary_score(text) + _user_chat_score(text),
@@ -1908,8 +1926,11 @@ def build_narration_plan(
                 break
             current = nxt
             attempts.append(current)
-        if attempts and (all(item[5] for item in attempts) or all(item[3] >= 4 for item in attempts)):
-            outline_only = all(item[3] >= 4 for item in attempts)
+        def _attempt_is_meta(item: tuple) -> bool:
+            return bool(item[5] or item[3] >= 4 or _is_analysis_draft(item[0]) or _is_model_chat_draft(item[0]))
+
+        if attempts and all(_attempt_is_meta(item) for item in attempts):
+            outline_only = all(item[3] >= 4 or _is_analysis_draft(item[0]) or _is_model_chat_draft(item[0]) for item in attempts)
             logger.info('narration plan path=%s', 'spoken-lines' if outline_only else 'plain-lines')
             prompt = (
                 _spoken_lines_prompt(block, low, high, simplified=simplified)
@@ -1935,10 +1956,10 @@ def build_narration_plan(
             reasons.append('还是在评论稿子')
         if _user_chat_score(script) and '还是在跟用户聊天' not in reasons:
             reasons.append('还是在跟用户聊天')
-        if outline >= 4 or _is_analysis_draft(script):
+        if outline >= 4 or _is_analysis_draft(script) or _is_model_chat_draft(script):
             spoken = [
                 item for item in usable
-                if item[3] < 4 and not _is_analysis_draft(item[0])
+                if item[3] < 4 and not _is_analysis_draft(item[0]) and not _is_model_chat_draft(item[0])
             ]
             if spoken:
                 _index, (script, problems, notes, outline, script_labels, _junk) = min(
@@ -2109,6 +2130,22 @@ def _source_duration(project_id: str) -> float:
     return probed
 
 
+def _segment_is_analysis(text: str) -> bool:
+    """One saved segment that is outline or commentary, not a spoken sentence."""
+    raw = (text or '').strip()
+    if not raw:
+        return False
+    if _is_outline_heading_line(raw) or _is_analysis_opener(raw) or _analyses_supplied_text(raw):
+        return True
+    if raw.startswith('从内容来看') or '似乎涉及' in raw:
+        return True
+    if re.fullmatch(r'[\u4e00-\u9fff]{1,8}（[^）]{1,12}）', raw):
+        return True
+    if re.fullmatch(r'[\u4e00-\u9fffA-Za-z]{1,12}\s*[:：]\s*', raw):
+        return True
+    return '可能是' in raw and any(phrase in raw for phrase in ('成员', '暗示', '真人秀'))
+
+
 def _scrub_segment_text(text: str, *, simplified: bool) -> str:
     """Unambiguous junk only. Used when an already saved plan is opened or rendered."""
     from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
@@ -2130,19 +2167,6 @@ def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan
     """Clean old junk out of a saved plan. A manual edit is left as the user saved it."""
     if (plan.message or '') == '解说已更新':
         return plan, False
-    blob = '\n'.join([plan.script, *(segment.text for segment in plan.segments)])
-    if _is_analysis_draft(blob):
-        blank = [
-            segment.model_copy(update={'text': '', 'audio_rel': '', 'audio_duration': 0})
-            for segment in plan.segments
-        ]
-        cleared = plan.model_copy(update={
-            'segments': blank,
-            'script': '',
-            'quality_warning': True,
-            'message': '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。',
-        })
-        return _with_preview_timeline(cleared, None), True
     changed = False
     cleaned_segments: list[tuple[NarrationSegment, str]] = []
     for segment in plan.segments:
@@ -2176,6 +2200,9 @@ def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan
             changed = True
     kept: list[NarrationSegment] = []
     for segment, text in cleaned_segments[:end]:
+        if _segment_is_analysis(text):
+            changed = True
+            continue
         if not text.strip() and segment.audio_mode != 'original':
             changed = True
             continue
@@ -2184,6 +2211,17 @@ def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan
             update['audio_rel'] = ''
             update['audio_duration'] = 0
         kept.append(segment.model_copy(update=update))
+    if not any(segment.text.strip() for segment in kept):
+        notice = '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。'
+        failed = plan.model_copy(update={
+            'status': 'failed',
+            'script': '',
+            'segments': [],
+            'quality_warning': False,
+            'message': notice,
+            'error': notice,
+        })
+        return failed, True
     if not changed:
         return plan, False
     renumbered: list[NarrationSegment] = []

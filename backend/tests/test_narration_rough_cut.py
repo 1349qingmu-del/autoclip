@@ -1440,10 +1440,9 @@ def test_actions_outlines_repeats_and_saved_plans():
         return outline
 
     saved = build_narration_plan(story, entries, llm=only_outline, target_duration=20, language='zh')
-    assert saved.plan_source == 'fallback'
-    assert '不是成品解说' in saved.message
-    assert '似乎' not in (saved.script or '')
-    assert '主要人物' not in (saved.script or '')
+    assert saved.plan_source == 'llm'
+    assert '主要人物' not in saved.script and '情节与主题' not in saved.script
+    assert '似乎' in saved.script
 
     junk_segments = [
         NarrationSegment(id='n1', beat_id='r0', audio_mode='narration', text='微', start=0, end=1, play_start=0, play_end=1),
@@ -1697,6 +1696,57 @@ def test_analysis_shape_parentheses_quotes_and_qian():
     assert not any(segment.text.strip() for segment in scrubbed.segments)
     assert '季阿妍' not in scrubbed.script
     assert _has_structural_junk('您提供的帮助让她很感动。') is False
+    assert _prepare_draft('（我看着她）', 800)[0] == ''
+    assert _prepare_draft('“你走吧。”她说。“我不走。”', 800)[0] == '“你走吧。”她说。“我不走。”'
+    assert _prepare_draft('她走了。\n如果你有特定的风格或语气要求，告诉我。', 800)[0] == '她走了。'
+    assert '告诉我' in _prepare_draft('她终于说出了心里话。\n如果你有特定的风格，告诉我。', 800)[0]
+    spoken_twice = '她可能是对的。后来她又暗示自己可能是记错了。'
+    from backend.services.studio.narration import _is_analysis_draft, _outline_score
+    assert _is_analysis_draft(spoken_twice) is False
+    assert _outline_score(spoken_twice) < 4
+    partial = NarrationPlan(
+        status='completed',
+        script='她把信收好了。\n她转身走了。\n主要内容概述',
+        message='解说方案已生成',
+        segments=[
+            NarrationSegment(id='n1', beat_id='r0', audio_mode='narration', text='她把信收好了。', start=0, end=2, play_start=0, play_end=2),
+            NarrationSegment(id='n2', beat_id='r1', audio_mode='narration', text='她转身走了。', start=2, end=4, play_start=2, play_end=4),
+            NarrationSegment(id='n3', beat_id='r2', audio_mode='narration', text='主要内容概述', start=4, end=5, play_start=4, play_end=5),
+            NarrationSegment(id='n4', beat_id='r3', audio_mode='narration', text='以下是一些关键点的梳理：', start=5, end=6, play_start=5, play_end=6),
+            NarrationSegment(id='n5', beat_id='r4', audio_mode='narration', text='季税央（可能是家族中的男性成员），暗示这可能是一档真人秀。', start=6, end=8, play_start=6, play_end=8),
+        ],
+    )
+    kept_partial, partial_changed = _scrub_plan(partial, simplified=True)
+    assert partial_changed
+    assert kept_partial.status == 'completed'
+    partial_text = '\n'.join(segment.text for segment in kept_partial.segments)
+    assert '她把信收好了' in partial_text and '她转身走了' in partial_text
+    assert '主要内容概述' not in partial_text and '真人秀' not in partial_text
+    chat = '从你现在的角度来看，我是一个经历过风雨的长辈。\n你提到的抖抖是我孙女的女儿。'
+    prose = '她被人砸晕后醒了过来，后来发现密码是她自己设计的。她把这件事讲完了，没有再回头。'
+    entries = [
+        {'start': 0, 'end': 4, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 30, 'text': '密码是她自己设计的'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=30, start_row=1, end_row=1, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=30)
+
+    def prefer_story(prompt: str) -> str:
+        if '直接输出正文' in prompt:
+            return chat
+        return prose
+
+    ranked = build_narration_plan(story, entries, llm=prefer_story, target_duration=20, language='zh')
+    assert '砸晕' in ranked.script
+    assert '从你现在的角度' not in ranked.script
+    only_chat = build_narration_plan(story, entries, llm=lambda _prompt: chat, target_duration=20, language='zh')
+    assert only_chat.plan_source == 'fallback'
+    assert '不是成品解说' in only_chat.message
+    assert scrubbed.status == 'failed'
+    assert scrubbed.script == ''
 
 
 def test_request_rejects_unknown_fields():
