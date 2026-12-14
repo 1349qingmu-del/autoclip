@@ -864,10 +864,12 @@ def _strip_speech_manner_colon(line: str) -> str:
 
 
 def _finalize_spoken(text: str) -> str:
-    """Last pass on a segment, including a 我： that was not at the start of a source line."""
+    """Last pass on a segment. The stored line is this text, so it must already be clean."""
     cleaned = _EMOJI.sub('', text or '')
     cleaned = re.sub(r'[#`]+', '', cleaned)
     cleaned = re.sub(r'\*\*?', '', cleaned)
+    cleaned = _strip_format_lines(cleaned)
+    cleaned = _strip_stage_directions(cleaned)
     lines: list[str] = []
     for line in cleaned.splitlines():
         line = _strip_speech_manner_colon(line.strip())
@@ -890,6 +892,11 @@ def _label_parts(line: str) -> tuple[str, bool] | None:
 _LABEL_VERBS = (
     '说', '告诉', '问', '写着', '留下', '喊', '道', '宣布', '叮嘱', '转向',
     '响了', '贴着', '来到', '响起',
+)
+# A repeated colon prefix with any of these is a narration clause, not a speaker name.
+_CLAUSE_MARKERS = (
+    '有', '是', '想', '要', '会', '能', '在', '把', '被', '让', '只有',
+    '觉得', '知道', '看见', '心里', '一个', '念头',
 )
 _PRONOUNS = frozenset({'我', '你', '他', '她'})
 
@@ -923,7 +930,12 @@ def _long_speaker_prefix(line: str) -> tuple[str, str] | None:
     label = (match.group(1) or match.group(2) or '').strip().strip('「」『』“”"')
     if len(label) < 7 or re.search(r'[。！？!?，,、；;]', label):
         return None
+    # 她心里只有一个念头 is a clause. A speaker label is a name, role, or pronoun.
+    if re.match(r'^(?:我|你|他|她).', label):
+        return None
     if any(verb in label for verb in _LABEL_VERBS) or _blocked_opener(label):
+        return None
+    if any(marker in label for marker in _CLAUSE_MARKERS):
         return None
     return label, (match.group(3) or '').strip()
 
@@ -1048,7 +1060,7 @@ def _strip_stage_directions(text: str) -> str:
         stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
         stripped = re.sub(r'\(([^)\n]{0,40})\)', paren, stripped)
         stripped = _strip_leading_directions(stripped)
-        if _is_bare_action_line(stripped) or _is_speech_manner_line(stripped):
+        if _is_bare_action_line(stripped) or _is_speech_manner_line(stripped) or _is_action_beat_line(stripped):
             continue
         if not re.search(r'[\u4e00-\u9fffA-Za-z0-9]', stripped):
             continue
@@ -1079,6 +1091,25 @@ def _is_bare_action_line(line: str) -> bool:
     if re.search(r'[\u4e00-\u9fff]{2}(?:轻声|小声|低声|高声|大声)?[说问喊答道]$', text):
         return False
     return text in _BARE_ACTIONS or _is_direction(text)
+
+
+def _is_action_beat_line(line: str) -> bool:
+    """A whole line that is only a gesture. 她沉默了 and 她低头不语 stay."""
+    raw = (line or '').strip()
+    text = raw.strip('。！？!?')
+    if not text or re.search(r'[「」""“”]', raw):
+        return False
+    if re.match(r'^(她|他|我|你)', text):
+        return False
+    if re.search(r'[，,].*(她|他|我|你)', text):
+        return False
+    if re.fullmatch(r'[\u4e00-\u9fff]{1,4}一声', text):
+        return True
+    if not re.match(r'^(?:轻|微微|温柔地|轻轻|缓缓|淡淡|冷冷|默默)', text):
+        return False
+    if not re.search(r'(一声|一笑|摸摸|拍拍|点头|摇头|叹|笑|低头|抬头)', text):
+        return False
+    return spoken_len(text) <= 24
 
 
 def _is_speech_manner_line(line: str) -> bool:
@@ -1115,7 +1146,7 @@ def _is_tail_meta(line: str) -> bool:
         return True
     if not text or re.search(r'(她|他)(问|说)', text):
         return False
-    if '如果你希望' in text and '我也可以' in text:
+    if '如果你' in text and '我也可以' in text:
         return True
     if '希望这个版本' in text or '如有需要' in text or text.startswith('如需'):
         return True
@@ -1181,6 +1212,17 @@ def _near_duplicate(left: str, right: str) -> bool:
     return match.size / min(len(left), len(right)) >= 0.7
 
 
+def _different_after_shared(newer: str, older: str) -> bool:
+    """回家 and 离开 are different endings, so both sentences stay."""
+    from difflib import SequenceMatcher
+    match = SequenceMatcher(None, older, newer).find_longest_match(0, len(older), 0, len(newer))
+    if match.size < 8:
+        return False
+    old_tail = older[match.a + match.size:]
+    new_tail = newer[match.b + match.size:]
+    return len(new_tail) >= 2 and new_tail != old_tail
+
+
 def _adds_content(newer: str, older: str) -> bool:
     """The later sentence says more than the earlier one, not just the same clause."""
     if spoken_len(newer) <= spoken_len(older):
@@ -1218,6 +1260,9 @@ def _drop_repeated_sentences(text: str) -> tuple[str, int]:
             kept[duplicate_at] = piece
             keys[duplicate_at] = key
             removed += 1
+        elif _different_after_shared(key, keys[duplicate_at]):
+            kept.append(piece)
+            keys.append(key)
         else:
             removed += 1
     if not removed:
@@ -1280,16 +1325,57 @@ _TIME_LINE = re.compile(
     r'^(?:(?:\d{1,2}[:：])?\d{1,2}[:：]\d{2}(?:[.,]\d+)?)'
     r'(?:\s*(?:-->|[-–—~～至])\s*(?:\d{1,2}[:：])?\d{1,2}[:：]\d{2}(?:[.,]\d+)?)?$'
 )
-_SECTION_HEADING = re.compile(r'^【[^】\n]{1,40}】[。！？!?]?$')
-_DRAFT_LABEL_LINE = re.compile(
-    r'^[「『“"\s]*(?:上一稿|下一稿|这一稿|初稿|原稿|修改稿|润色稿)\s*[」』”"]?\s*[:：﹕∶]?\s*[」』”"]?\s*$'
-)
-_NOTE_HEAD = re.compile(r'^(?:补充与润色说明|润色说明|修改说明)(?:\s*[:：﹕∶].*)?$')
+_SECTION_HEADING = re.compile(r'^【[^】\n]{1,80}】[。！？!?]?$')
 _REVISION_TITLE = re.compile(r'[（(](?:润色版|修改版)[）)]\s*$')
+_TITLE_WORDS = ('讲话', '解说', '文案', '剧本', '版本')
+_META_LABEL_WORDS = ('稿', '润色', '优化', '修改', '版本', '说明', '整理')
 
 
 def _content_lines(text: str) -> list[str]:
     return [line.strip() for line in (text or '').splitlines() if line.strip()]
+
+
+def _is_script_title(line: str) -> bool:
+    """A first-line title for the script, not a story sentence that happens to say 修改版."""
+    raw = (line or '').strip()
+    if not raw or re.search(r'[。！？!?]', raw) or not _REVISION_TITLE.search(raw):
+        return False
+    return any(word in raw for word in _TITLE_WORDS)
+
+
+def _is_meta_heading_line(line: str) -> bool:
+    """A short line that is only a draft or notes label, such as 上一稿整理与润色：."""
+    raw = (line or '').strip().strip('「」『』“”"')
+    if not raw or re.search(r'[。！？!?]', raw) or not re.search(r'[:：﹕∶]\s*$', raw):
+        return False
+    label = re.split(r'[:：﹕∶]', raw, maxsplit=1)[0].strip('「」『』“”"')
+    if not label or spoken_len(label) > 20:
+        return False
+    return any(word in label for word in _META_LABEL_WORDS)
+
+
+def _is_note_item(line: str) -> bool:
+    """A line that belongs in a notes block, not a narration sentence."""
+    raw = (line or '').strip()
+    if not raw or _is_meta_heading_line(raw) or raw[:1] in '：:':
+        return True
+    if re.match(r'^(?:[-*•]|（\d+）|\d+[.、])', raw):
+        return True
+    if '如果你' in raw and '我也可以' in raw:
+        return True
+    match = re.match(r'^([\u4e00-\u9fff]{2,12})[:：]', raw)
+    if not match:
+        return False
+    label = match.group(1)
+    return not any(marker in label for marker in (*_LABEL_VERBS, *_CLAUSE_MARKERS))
+
+
+def _trailing_notes_at(lines: list[str]) -> int | None:
+    """Index where a notes block starts, when every line after it is also a note."""
+    for index, line in enumerate(lines):
+        if _is_meta_heading_line(line) and all(_is_note_item(item) for item in lines[index + 1:]):
+            return index
+    return None
 
 
 def _has_structural_junk(text: str) -> bool:
@@ -1297,35 +1383,52 @@ def _has_structural_junk(text: str) -> bool:
     lines = _content_lines(text)
     if not lines:
         return False
-    first = lines[0]
-    if not re.search(r'[。！？!?]', first) and _REVISION_TITLE.search(first):
+    if _is_script_title(lines[0]):
         return True
     for line in lines:
-        if _TIME_LINE.match(line) or _SECTION_HEADING.match(line) or _DRAFT_LABEL_LINE.match(line):
+        if _TIME_LINE.match(line) or _SECTION_HEADING.match(line) or _is_meta_heading_line(line):
             return True
-        if _NOTE_HEAD.match(line):
+        if _is_action_beat_line(line):
             return True
+    if _trailing_notes_at(lines) is not None:
+        return True
     return bool(_repeated_long_labels(text))
 
 
 def _strip_format_lines(text: str) -> str:
     """Drop whole lines that are not narration. Leave every other line untouched."""
+    raw_lines = _content_lines(text)
+    if not raw_lines:
+        return ''
+    end = _trailing_notes_at(raw_lines)
+    body = raw_lines if end is None else raw_lines[:end]
     kept: list[str] = []
     title_checked = False
-    for line in (text or '').splitlines():
-        raw = line.strip()
-        if not raw:
-            continue
+    for raw in body:
         if not title_checked:
             title_checked = True
-            if not re.search(r'[。！？!?]', raw) and _REVISION_TITLE.search(raw):
+            if _is_script_title(raw):
                 continue
-        if _TIME_LINE.match(raw) or _SECTION_HEADING.match(raw) or _DRAFT_LABEL_LINE.match(raw):
+        if _TIME_LINE.match(raw) or _SECTION_HEADING.match(raw) or _is_meta_heading_line(raw):
             continue
-        if _NOTE_HEAD.match(raw):
-            break
         kept.append(raw)
     return '\n'.join(kept)
+
+
+def _clean_units(text: str) -> str:
+    """Split sentences, then drop a heading or action that only became its own line after the split."""
+    sentences = _sentences(text)
+    kept: list[str] = []
+    changed = False
+    for sentence in sentences:
+        cleaned = _strip_stage_directions(_strip_format_lines(sentence)).strip()
+        if cleaned != sentence.strip():
+            changed = True
+        if cleaned:
+            kept.append(cleaned)
+    if not changed:
+        return text
+    return ''.join(kept)
 
 
 def _prepare_draft(
@@ -1364,6 +1467,7 @@ def _prepare_draft(
     trimmed = _trim_to_high(clipped, high)
     if spoken_len(trimmed) < before:
         notes.append(f'有 {before} 个字，超过 {high}，已按句子截短')
+    trimmed = _clean_units(trimmed)
     return trimmed, notes, outlined, script_labels, junk
 
 
@@ -1999,8 +2103,8 @@ def run_render_job(project_id: str, run_id: str) -> None:
         _save(project_id, current, run_id=run_id)
 
 
-def _save_picture_draft(project_id: str, plan: NarrationPlan, video) -> str:
-    from backend.services.studio import intelligence, store
+def _picture_segments(plan: NarrationPlan):
+    """Scenes for the picture draft. Neighbouring narration segments merge past 30."""
     segments = []
     for segment in plan.segments:
         start = segment.play_start or segment.start
@@ -2019,6 +2123,34 @@ def _save_picture_draft(project_id: str, plan: NarrationPlan, video) -> str:
             start=start,
             end=end,
         ))
+    while len(segments) > 30:
+        best_index = 0
+        best_rank: tuple[int, float] | None = None
+        for index in range(len(segments) - 1):
+            left, right = segments[index], segments[index + 1]
+            narration_pair = left.scene_role != 'climax' and right.scene_role != 'climax'
+            gap = max(0.0, right.start - left.end)
+            rank = (0 if narration_pair else 1, gap)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_index = index
+        left, right = segments[best_index], segments[best_index + 1]
+        segments[best_index] = RoughSegment(
+            beat_id=left.beat_id,
+            label=f'{left.label} {right.label}'.strip()[:120] or '片段',
+            summary=f'{left.summary}{right.summary}'[:1000],
+            beat_role=left.beat_role,
+            scene_role=left.scene_role,
+            start=min(left.start, right.start),
+            end=max(left.end, right.end),
+        )
+        segments.pop(best_index + 1)
+    return segments
+
+
+def _save_picture_draft(project_id: str, plan: NarrationPlan, video) -> str:
+    from backend.services.studio import intelligence, store
+    segments = _picture_segments(plan)
     rough = RoughCutPlan(
         order=plan.order,
         target_duration=float(plan.target_duration),

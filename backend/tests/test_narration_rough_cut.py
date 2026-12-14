@@ -1273,6 +1273,86 @@ def test_format_junk_is_dropped_and_ranks_below_plain_narration():
     assert sum(1 for prompt in prompts if '不要时间码' in prompt) == 1
 
 
+def test_saved_script_and_segments_are_cleaned_and_long_drafts_render():
+    from backend.services.studio.narration import NarrationPlan, NarrationSegment, _picture_segments, _prepare_draft
+    from backend.services.studio.rough_cut import RoughCutPlan, draft_from_plan
+    body = '她被人砸晕后醒了过来，后来发现密码是她自己设计的。她把这件事讲完了。'
+    raw = '\n'.join([
+        '她说完了。【场景：季家客厅，众人围坐，气氛温馨】',
+        '上一稿整理与润色：',
+        '润色后的版本：',
+        '轻笑一声，语气中带着责备又不失慈爱。',
+        '温柔地摸摸小院的头。',
+        '轻叹一声。',
+        body,
+        '优化说明：',
+        '语言更流畅：句子更顺。',
+        '情感更细腻：责备里有慈爱。',
+        '如果你有特定的风格偏好（如更正式、更文艺、更口语化），我也可以进一步调整。',
+    ])
+    cleaned = _prepare_draft(raw, 800)[0]
+    assert '场景' not in cleaned and '上一稿' not in cleaned and '润色后的版本' not in cleaned
+    assert '轻笑' not in cleaned and '摸摸' not in cleaned and '轻叹' not in cleaned
+    assert '优化说明' not in cleaned and '语言更流畅' not in cleaned and '我也可以' not in cleaned
+    assert '砸晕' in cleaned and '她说完了' in cleaned
+    kept = '\n'.join([
+        '她心里只有一个念头：回家。',
+        '她心里只有一个念头：离开。',
+        '她留下一张纸条。',
+        '修改说明：请勿外传。',
+        '她转身走了。',
+        '她的秘密（修改版）',
+        '她沉默了',
+        '她低头不语',
+    ])
+    kept_text = _prepare_draft(kept, 800)[0]
+    for line in kept.splitlines():
+        assert line in kept_text
+    secret = _prepare_draft('她的秘密（修改版）\n她转身走了。', 800)[0]
+    assert secret.startswith('她的秘密（修改版）')
+    assert '她转身走了' in secret
+    assert _prepare_draft('季家太奶奶的讲话（润色版）\n她说完了。', 800)[0] == '她说完了。'
+
+    entries = [
+        {'start': 0, 'end': 4, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 30, 'text': '密码是她自己设计的'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=30, start_row=1, end_row=1, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=30)
+    plan = build_narration_plan(story, entries, llm=lambda _prompt: raw, target_duration=20, language='zh')
+    assert '场景' not in plan.script and '上一稿' not in plan.script and '轻叹' not in plan.script
+    assert '优化说明' not in plan.script and '我也可以' not in plan.script
+    assert '砸晕' in plan.script
+    assert plan.segments
+    assert all('场景' not in segment.text and '上一稿' not in segment.text for segment in plan.segments)
+    assert all('轻笑' not in segment.text and '轻叹' not in segment.text and '摸摸' not in segment.text for segment in plan.segments)
+    assert any('砸晕' in segment.text for segment in plan.segments)
+
+    segments = [
+        NarrationSegment(
+            id=f'n{index + 1}', beat_id=f'r{index}', audio_mode='narration',
+            text=f'第{index + 1}句她把事情讲完了。',
+            start=index * 2, end=index * 2 + 1.5,
+            play_start=index * 2, play_end=index * 2 + 1.5,
+        )
+        for index in range(31)
+    ]
+    wide = NarrationPlan(title='解说', script='她把事情讲完了。', segments=segments, status='completed')
+    scenes = _picture_segments(wide)
+    assert len(scenes) == 30
+    assert scenes[0].start == 0
+    assert scenes[-1].end == 30 * 2 + 1.5
+    draft = draft_from_plan(RoughCutPlan(
+        order='chronological', target_duration=90, title='解说', hook='', segments=scenes,
+    ))
+    assert len(draft.scenes) == 30
+    assert draft.scenes[0].start == 0
+    assert draft.scenes[-1].end == scenes[-1].end
+
+
 def test_request_rejects_unknown_fields():
     with pytest.raises(Exception):
         NarrationRequest(style='compact_recap', target_duration=60, order='chronological', voice='zh-CN-YunxiNeural', speed=1, extra=True)
