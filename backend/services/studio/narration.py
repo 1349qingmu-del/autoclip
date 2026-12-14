@@ -1129,9 +1129,11 @@ def _is_stage_parenthetical(inner: str) -> bool:
 
 
 def _is_story_parenthetical(inner: str) -> bool:
-    """（她说她不会回来了。） is narration. （2025年） and （修改版） stay marked."""
+    """（她说她不会回来了。） is narration. （她的女儿） and （2025年） stay marked."""
     text = (inner or '').strip().strip('。！？!?')
     if not text or _is_stage_parenthetical(text):
+        return False
+    if spoken_len(text) <= 8 and '的' in text and not re.search(r'(说|离开|回来|走了|知道)', text):
         return False
     if re.match(r'^(她|他|那年|一日|有一天)', text):
         return True
@@ -1554,13 +1556,42 @@ _MODEL_CHAT_MARKERS = (
 )
 
 
-def _is_model_chat_draft(text: str) -> bool:
-    """The model answering the user. The same words inside a later spoken line stay."""
-    lines = _content_lines(text)
-    if not lines:
+def _is_character_aside(line: str) -> bool:
+    """如果你有特定的风格，告诉我。 is a character. A rewrite offer is the model."""
+    raw = (line or '').strip()
+    if '如果你有特定的风格' in raw and '告诉我' in raw and '语气' not in raw and '要求' not in raw and '调整' not in raw:
+        return True
+    return False
+
+
+def _is_model_reply_line(line: str) -> bool:
+    """The model talking to the user about the material or the writing."""
+    raw = (line or '').strip()
+    if not raw or _is_character_aside(raw):
         return False
-    opening = lines[0]
-    return any(marker in opening for marker in _MODEL_CHAT_MARKERS)
+    if re.match(r'^(她|他)', raw) and not any(marker in raw for marker in _MODEL_CHAT_MARKERS):
+        return False
+    if any(marker in raw for marker in _MODEL_CHAT_MARKERS):
+        return True
+    if '我们可以一起聊聊' in raw or '我很期待听到你的想法' in raw or '我很期待听到您的想法' in raw:
+        return True
+    if '如果需要继续扩展' in raw or '需要我继续写下去' in raw:
+        return True
+    if '如果你愿意' in raw and '聊聊' in raw:
+        return True
+    return False
+
+
+def _is_model_chat_draft(text: str) -> bool:
+    """The draft is the model replying to the user, not one quoted line inside a story."""
+    lines = _content_lines(text)
+    replies = [line for line in lines if _is_model_reply_line(line)]
+    if not replies:
+        return False
+    story = sum(1 for line in lines if re.match(r'^(她|他)', line.strip()))
+    if story >= 2 and len(replies) == 1 and replies[0] not in (lines[0], lines[-1]):
+        return False
+    return True
 
 
 def _starts_with_analysis(text: str) -> bool:
@@ -1606,7 +1637,11 @@ def _is_commentary_line(line: str) -> bool:
         return True
     if '如果您希望' in raw and '我也可以' in raw:
         return True
-    if '是否需要我继续' in raw or '是否需要我深化' in raw or re.search(r'需要我帮您.+吗', raw):
+    if '是否需要我继续' in raw or '是否需要我深化' in raw or '需要我继续写下去' in raw or re.search(r'需要我帮您.+吗', raw):
+        return True
+    if '如果需要继续扩展' in raw or ('如果你愿意' in raw and '聊聊' in raw):
+        return True
+    if '我很期待听到你的想法' in raw or '我很期待听到您的想法' in raw:
         return True
     if '润色' in raw and any(word in raw for word in ('原意', '流畅', '细腻', '调整')):
         return True
@@ -2130,20 +2165,54 @@ def _source_duration(project_id: str) -> float:
     return probed
 
 
-def _segment_is_analysis(text: str) -> bool:
-    """One saved segment that is outline or commentary, not a spoken sentence."""
-    raw = (text or '').strip()
+def _line_is_pure_analysis(line: str) -> bool:
+    """A heading, a character-list label, or commentary on the source. Not 他可能是家族成员。"""
+    raw = (line or '').strip()
     if not raw:
         return False
-    if _is_outline_heading_line(raw) or _is_analysis_opener(raw) or _analyses_supplied_text(raw):
+    if _is_outline_heading_line(raw) or _is_analysis_opener(raw) or _is_notes_heading(raw):
         return True
-    if raw.startswith('从内容来看') or '似乎涉及' in raw:
-        return True
-    if re.fullmatch(r'[\u4e00-\u9fff]{1,8}（[^）]{1,12}）', raw):
+    if _analyses_supplied_text(raw):
         return True
     if re.fullmatch(r'[\u4e00-\u9fffA-Za-z]{1,12}\s*[:：]\s*', raw):
         return True
-    return '可能是' in raw and any(phrase in raw for phrase in ('成员', '暗示', '真人秀'))
+    if re.fullmatch(r'[\u4e00-\u9fff]{1,8}（[^）]{1,8}）', raw):
+        return True
+    if re.match(r'^[\u4e00-\u9fff]{1,8}[:：]', raw) and any(
+        phrase in raw for phrase in ('似乎涉及', '这段文字', '这段内容', '从内容来看')
+    ):
+        return True
+    if '真人秀' in raw or ('可能是' in raw and '成员' in raw and '（' in raw):
+        return True
+    return False
+
+
+def _segment_is_wholly_analysis(text: str) -> bool:
+    lines = _content_lines(text)
+    return bool(lines) and all(_line_is_pure_analysis(line) for line in lines)
+
+
+def _segment_mixes_analysis(text: str) -> bool:
+    lines = _content_lines(text)
+    if len(lines) < 2:
+        return False
+    flags = [_line_is_pure_analysis(line) for line in lines]
+    return any(flags) and not all(flags)
+
+
+def _plan_is_analysis(text: str) -> bool:
+    """Outline headings plus commentary, or a list of character labels. One 可能是 is not enough."""
+    if _is_analysis_draft(text):
+        return True
+    lines = _content_lines(text)
+    labels = [line for line in lines if re.match(r'^[\u4e00-\u9fff]{2,8}[:：]', line)]
+    if len(labels) >= 2:
+        return True
+    if any(_is_outline_heading_line(line) and re.search(r'(梳理|概述|分析)', line) for line in lines):
+        return True
+    has_heading = any(_is_outline_heading_line(line) or line.strip() == '其他角色' for line in lines)
+    has_comment = any(phrase in line for line in lines for phrase in ('暗示', '似乎涉及', '这段文字', '这段内容'))
+    return has_heading and has_comment
 
 
 def _scrub_segment_text(text: str, *, simplified: bool) -> str:
@@ -2151,7 +2220,7 @@ def _scrub_segment_text(text: str, *, simplified: bool) -> str:
     from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
     cleaned = to_simplified_zh(text) if simplified else (text or '')
     cleaned = _strip_structural_lines(cleaned)
-    cleaned = _strip_stage_directions(cleaned)
+    cleaned = _strip_stage_directions(cleaned, unwrap_quotes=True)
     lines: list[str] = []
     for line in cleaned.splitlines():
         line = _strip_speech_manner_colon(line.strip())
@@ -2198,9 +2267,27 @@ def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan
         if len(heading) == 1 and (_is_short_colon_heading(heading[0]) or _is_meta_heading_line(heading[0])):
             end -= 1
             changed = True
+    blob = '\n'.join(text for _segment, text in cleaned_segments if text.strip())
+    analysis = _plan_is_analysis(blob) or _is_model_chat_draft(blob)
+    mixed = _plan_is_analysis(blob) and any(_segment_mixes_analysis(text) for _segment, text in cleaned_segments)
+    spoken_left = any(
+        text.strip() and not _segment_is_wholly_analysis(text)
+        for _segment, text in cleaned_segments
+    )
+    if _is_model_chat_draft(blob) or (analysis and (mixed or not spoken_left)):
+        notice = '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。'
+        failed = plan.model_copy(update={
+            'status': 'failed',
+            'script': '',
+            'segments': [],
+            'quality_warning': False,
+            'message': notice,
+            'error': notice,
+        })
+        return failed, True
     kept: list[NarrationSegment] = []
     for segment, text in cleaned_segments[:end]:
-        if _segment_is_analysis(text):
+        if analysis and _segment_is_wholly_analysis(text):
             changed = True
             continue
         if not text.strip() and segment.audio_mode != 'original':

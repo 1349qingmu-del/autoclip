@@ -1701,7 +1701,7 @@ def test_analysis_shape_parentheses_quotes_and_qian():
     assert _prepare_draft('她走了。\n如果你有特定的风格或语气要求，告诉我。', 800)[0] == '她走了。'
     assert '告诉我' in _prepare_draft('她终于说出了心里话。\n如果你有特定的风格，告诉我。', 800)[0]
     spoken_twice = '她可能是对的。后来她又暗示自己可能是记错了。'
-    from backend.services.studio.narration import _is_analysis_draft, _outline_score
+    from backend.services.studio.narration import _is_analysis_draft, _is_model_chat_draft, _outline_score
     assert _is_analysis_draft(spoken_twice) is False
     assert _outline_score(spoken_twice) < 4
     partial = NarrationPlan(
@@ -1747,6 +1747,49 @@ def test_analysis_shape_parentheses_quotes_and_qian():
     assert '不是成品解说' in only_chat.message
     assert scrubbed.status == 'failed'
     assert scrubbed.script == ''
+    assert _prepare_draft('小院（她的女儿）回来了。', 800)[0] == '小院（她的女儿）回来了。'
+    assert _prepare_draft('他可能是家族里最聪明的成员。', 800)[0] == '他可能是家族里最聪明的成员。'
+    assert _prepare_draft('她说他可能是家族成员，这暗示了很多。', 800)[0] == '她说他可能是家族成员，这暗示了很多。'
+    assert _prepare_draft('从内容来看，她早就知道了。', 800)[0] == '从内容来看，她早就知道了。'
+    assert '其他角色' in _prepare_draft('她把信收好。\n其他角色\n她转身走了。', 800)[0]
+    chat_body = '\n'.join([
+        '我是季税央威大的母亲，季家的太奶奶。',
+        '从你现在的角度来看，我是一个经历过风雨的长辈。',
+        '你提到的“抖抖”是我孙女阿妍的女儿。',
+    ])
+    assert _is_model_chat_draft(chat_body) is True
+    endings = _prepare_draft('\n'.join([
+        '她把这件事讲完了。',
+        '如果你愿意，我们可以一起聊聊季家的故事，或者你对季税央威大的看法。',
+        '我很期待听到你的想法。',
+        '如果需要继续扩展，可以加入更多关于家庭成员之间的互动。',
+        '需要我继续写下去吗？',
+    ]), 800)[0]
+    assert endings == '她把这件事讲完了。'
+    quoted = NarrationPlan(
+        status='completed',
+        script='“她把信收好了。”',
+        message='解说方案已生成',
+        segments=[NarrationSegment(
+            id='n1', beat_id='r0', audio_mode='narration', text='“她把信收好了。”',
+            start=0, end=2, play_start=0, play_end=2,
+        )],
+    )
+    unwrapped, quote_changed = _scrub_plan(quoted, simplified=False)
+    assert quote_changed
+    assert unwrapped.segments[0].text == '她把信收好了。'
+    mixed = NarrationPlan(
+        status='completed',
+        script='她把信收好了。\n以下是一些关键点的梳理：她后来离开了。',
+        message='解说方案已生成',
+        segments=[NarrationSegment(
+            id='n1', beat_id='r0', audio_mode='narration',
+            text='以下是一些关键点的梳理：\n她后来离开了。',
+            start=0, end=4, play_start=0, play_end=4,
+        )],
+    )
+    failed_mix, mix_changed = _scrub_plan(mixed, simplified=False)
+    assert mix_changed and failed_mix.status == 'failed' and failed_mix.script == ''
 
 
 def test_request_rejects_unknown_fields():
