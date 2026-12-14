@@ -268,6 +268,19 @@ def _expand_prompt(previous: str, block: str, low: int, high: int, *, simplified
     )
 
 
+def _spoken_lines_prompt(block: str, low: int, high: int, *, simplified: bool) -> str:
+    """One retry when every draft is an outline or an analysis, not spoken narration."""
+    script = '全文使用简体中文。\n' if simplified else ''
+    return (
+        '请改成口播解说，一行一句，像在讲故事。不要提纲，不要小标题，不要分析。\n'
+        '不要写似乎、可能是、暗示。不要时间码，不要【】，不要说话人名字，不要动作提示。\n'
+        '用第三人称讲述字幕里的事。不要照抄字幕，不要编造字幕里没有的情节。\n'
+        f'{script}'
+        f'大约 {low} 到 {high} 个字。只输出正文。\n\n'
+        f'字幕：\n{block}'
+    )
+
+
 def _plain_lines_prompt(block: str, low: int, high: int, *, simplified: bool) -> str:
     """One retry when every draft is wrapped in titles, timestamps or notes."""
     script = '全文使用简体中文。\n' if simplified else ''
@@ -810,13 +823,30 @@ def _outline_score(text: str) -> int:
             score += 1
         if raw.count('可能') >= 2:
             score += 2
+    analysis = raw.count('似乎') + raw.count('可能是') + raw.count('暗示')
+    if analysis >= 2:
+        score += 4
     return score
+
+
+def _is_section_title_line(line: str) -> bool:
+    """主要人物与关系 / 情节与主题. A story sentence is not a heading."""
+    raw = (line or '').strip()
+    if not raw or re.search(r'[。！？!?，,：:；;]', raw):
+        return False
+    if re.match(r'^(她|他|我|你)', raw):
+        return False
+    if spoken_len(raw) < 4 or spoken_len(raw) > 14:
+        return False
+    return '与' in raw or raw.endswith(('关系', '主题', '分析', '总结'))
 
 
 def _looks_like_heading(line: str) -> bool:
     if any(mark in line for mark in ('。', '！', '？', '!', '?')):
         return False
     if re.match(r'^[一二三四五六七八九十百]+、', line):
+        return True
+    if _is_section_title_line(line):
         return True
     if spoken_len(line) <= 22 and any(phrase in line for phrase in ('核心矛盾', '情感冲突', '内容分析', '总结')):
         return True
@@ -1049,17 +1079,21 @@ def _strip_stage_directions(text: str) -> str:
 
     def bracket(match: re.Match) -> str:
         inner = match.group(1)
-        if re.search(r'\d', inner):
+        if re.search(r'\d', inner) or not _is_direction(inner):
             return match.group(0)
-        return '' if _is_direction(inner) else match.group(0)
+        return ''
 
     lines = []
     for line in (text or '').splitlines():
         stripped = _strip_asterisks(line.strip())
-        stripped = re.sub(r'【([^】\n]{0,40})】', bracket, stripped)
+        stripped = re.sub(r'^(?!她|他|我|你)[\u4e00-\u9fff][ \u3000]+', '', stripped)
+        stripped = _strip_leading_action(stripped)
+        stripped = re.sub(r'【([^】\n]{0,40})】\s*[:：﹕∶]?', bracket, stripped)
         stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
         stripped = re.sub(r'\(([^)\n]{0,40})\)', paren, stripped)
         stripped = _strip_leading_directions(stripped)
+        if spoken_len(stripped) == 1 or _is_tone_line(stripped):
+            continue
         if _is_bare_action_line(stripped) or _is_speech_manner_line(stripped) or _is_action_beat_line(stripped):
             continue
         if not re.search(r'[\u4e00-\u9fffA-Za-z0-9]', stripped):
@@ -1093,16 +1127,52 @@ def _is_bare_action_line(line: str) -> bool:
     return text in _BARE_ACTIONS or _is_direction(text)
 
 
+def _is_tone_line(line: str) -> bool:
+    """语气中带着一丝责备. A story sentence that merely mentions tone stays."""
+    text = (line or '').strip().strip('。！？!?')
+    return bool(re.fullmatch(r'语气(?:中|里)?带着[\u4e00-\u9fff，,]{0,20}', text))
+
+
+def _is_gesture_clause(part: str) -> bool:
+    text = (part or '').strip().strip('。！？!?')
+    if not text:
+        return True
+    if re.fullmatch(r'语气(?:中|里)?带着[\u4e00-\u9fff]{0,16}', text):
+        return True
+    if re.fullmatch(r'(?:轻|微微|温柔地|轻轻|缓缓|淡淡|冷冷|默默)?[\u4e00-\u9fff]{0,6}(?:一声|一笑)', text):
+        return True
+    return False
+
+
+def _strip_leading_action(line: str) -> str:
+    """转头看向阿妍 阿妍，… keeps the speech. Narration with a space stays."""
+    text = (line or '').strip()
+    if re.match(r'^(她|他|我|你)', text):
+        return text
+    match = re.match(
+        r'^(?:转头看向|转头|转向|看向|站起身来|站起身|坐回座位|坐回|拿起筷子|拿起|走到|踱步到|踱步|温柔地看着)'
+        r'(?:[，,][^ \u3000。！？!?\n]{0,18})*'
+        r'[^\s。！？!?\n]{0,14}'
+        r'[ \u3000]+'
+        r'(\S.+)$',
+        text,
+    )
+    if not match:
+        return text
+    return match.group(1).strip()
+
+
 def _is_action_beat_line(line: str) -> bool:
-    """A whole line that is only a gesture. 她沉默了 and 她低头不语 stay."""
+    """A whole line that is only a gesture. 淡淡一笑，不再说话。 stays."""
     raw = (line or '').strip()
     text = raw.strip('。！？!?')
     if not text or re.search(r'[「」""“”]', raw):
         return False
     if re.match(r'^(她|他|我|你)', text):
         return False
-    if re.search(r'[，,].*(她|他|我|你)', text):
-        return False
+    parts = [part.strip() for part in re.split(r'[，,]', text) if part.strip()]
+    if len(parts) > 1:
+        return all(_is_gesture_clause(part) for part in parts)
     if re.fullmatch(r'[\u4e00-\u9fff]{1,4}一声', text):
         return True
     if not re.match(r'^(?:轻|微微|温柔地|轻轻|缓缓|淡淡|冷冷|默默)', text):
@@ -1146,7 +1216,8 @@ def _is_tail_meta(line: str) -> bool:
         return True
     if not text or re.search(r'(她|他)(问|说)', text):
         return False
-    if '如果你' in text and '我也可以' in text:
+    # Only an offer to rewrite the draft. 如果你不愿意，我也可以帮你。 stays.
+    if '如果你' in text and '我也可以' in text and any(word in text for word in ('风格', '版本', '调整', '修改', '润色', '改写')):
         return True
     if '希望这个版本' in text or '如有需要' in text or text.startswith('如需'):
         return True
@@ -1245,6 +1316,9 @@ def _drop_repeated_sentences(text: str) -> tuple[str, int]:
     for piece in _sentences(text):
         key = _norm_sentence(piece)
         if len(key) < 8:
+            if len(key) >= 4 and key in keys:
+                removed += 1
+                continue
             kept.append(piece)
             keys.append(key)
             continue
@@ -1361,7 +1435,7 @@ def _is_note_item(line: str) -> bool:
         return True
     if re.match(r'^(?:[-*•]|（\d+）|\d+[.、])', raw):
         return True
-    if '如果你' in raw and '我也可以' in raw:
+    if '如果你' in raw and '我也可以' in raw and any(word in raw for word in ('风格', '版本', '调整', '修改', '润色', '改写')):
         return True
     match = re.match(r'^([\u4e00-\u9fff]{2,12})[:：]', raw)
     if not match:
@@ -1409,7 +1483,7 @@ def _strip_format_lines(text: str) -> str:
             title_checked = True
             if _is_script_title(raw):
                 continue
-        if _TIME_LINE.match(raw) or _SECTION_HEADING.match(raw) or _is_meta_heading_line(raw):
+        if _TIME_LINE.match(raw) or _SECTION_HEADING.match(raw) or _is_meta_heading_line(raw) or _is_section_title_line(raw):
             continue
         kept.append(raw)
     return '\n'.join(kept)
@@ -1566,9 +1640,10 @@ def build_narration_plan(
         stitched = subtitle_overlap(text, source_text) >= 0.62
         far_short = length < int(low * 0.5) and (_roleplay_score(text) > 0 or text.count('我') >= 2)
         repeats = 1 if any(note.startswith('有重复') for note in notes) else 0
-        # Format junk loses to any draft that is plain narration. Then commentary and repeats.
+        # Format junk, then an outline, loses to any spoken narration.
         return (
             1 if junk else 0,
+            1 if outline >= 4 else 0,
             len(severe),
             _commentary_score(text) + _user_chat_score(text),
             repeats,
@@ -1603,11 +1678,15 @@ def build_narration_plan(
                 break
             current = nxt
             attempts.append(current)
-        if attempts and all(item[5] for item in attempts):
-            logger.info('narration plan path=plain-lines')
-            plain = take(_ask_llm(
-                caller, _plain_lines_prompt(block, low, high, simplified=simplified), high=high,
-            ))
+        if attempts and (all(item[5] for item in attempts) or all(item[3] >= 4 for item in attempts)):
+            outline_only = all(item[3] >= 4 for item in attempts)
+            logger.info('narration plan path=%s', 'spoken-lines' if outline_only else 'plain-lines')
+            prompt = (
+                _spoken_lines_prompt(block, low, high, simplified=simplified)
+                if outline_only
+                else _plain_lines_prompt(block, low, high, simplified=simplified)
+            )
+            plain = take(_ask_llm(caller, prompt, high=high))
             if plain[0] and not _is_meta(plain[0]):
                 attempts.append(plain)
         usable = [item for item in attempts if _draft_usable(item[0], source_text, low)]
@@ -1787,6 +1866,64 @@ def _source_duration(project_id: str) -> float:
     return probed
 
 
+def _scrub_segment_text(text: str, *, simplified: bool) -> str:
+    """Unambiguous junk only. Used when an already saved plan is opened or rendered."""
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    cleaned = to_simplified_zh(text) if simplified else (text or '')
+    cleaned = _strip_format_lines(cleaned)
+    cleaned = _strip_stage_directions(cleaned)
+    lines: list[str] = []
+    for line in cleaned.splitlines():
+        line = _strip_speech_manner_colon(line.strip())
+        line = re.sub(r'^(?:我|你|他|她)\s*[:：﹕∶]\s*', '', line)
+        if spoken_len(line) <= 1:
+            continue
+        if line:
+            lines.append(line)
+    return '\n'.join(lines).strip()
+
+
+def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan, bool]:
+    """Clean old junk out of a saved plan. A manual edit is left as the user saved it."""
+    if (plan.message or '') == '解说已更新':
+        return plan, False
+    changed = False
+    kept: list[NarrationSegment] = []
+    for segment in plan.segments:
+        text = _scrub_segment_text(segment.text, simplified=simplified)
+        if text != segment.text:
+            changed = True
+        if not text.strip() and segment.audio_mode != 'original':
+            changed = True
+            continue
+        update: dict[str, Any] = {'text': text}
+        if text != segment.text:
+            update['audio_rel'] = ''
+            update['audio_duration'] = 0
+        kept.append(segment.model_copy(update=update))
+    if not changed:
+        return plan, False
+    renumbered: list[NarrationSegment] = []
+    for index, segment in enumerate(kept, start=1):
+        new_id = f'n{index}'
+        extra: dict[str, Any] = {}
+        if segment.id != new_id:
+            extra = {'id': new_id, 'audio_rel': '', 'audio_duration': 0}
+        renumbered.append(segment.model_copy(update=extra) if extra else segment)
+    if any(segment.text != original.text for segment, original in zip(renumbered, plan.segments)) or len(renumbered) != len(plan.segments):
+        renumbered = [segment.model_copy(update={'audio_rel': '', 'audio_duration': 0}) for segment in renumbered]
+    plan = plan.model_copy(update={'segments': renumbered})
+    return _with_preview_timeline(plan, None), True
+
+
+def _scrub_loaded(project_id: str, plan: NarrationPlan) -> NarrationPlan:
+    simplified = wants_simplified_chinese(project_output_language(project_id), plan.script)
+    scrubbed, changed = _scrub_plan(plan, simplified=simplified)
+    if changed:
+        _save(project_id, scrubbed)
+    return scrubbed
+
+
 def get_narration(project_id: str) -> dict[str, Any]:
     from backend.services.studio import store
     raw = store.read(project_id).get('narration')
@@ -1798,7 +1935,14 @@ def get_narration(project_id: str) -> dict[str, Any]:
                 state['narration'] = current
             return current
         raw = store.change(project_id, mutate)
-    return public_narration(raw)
+    if not isinstance(raw, dict) or raw.get('status') in (None, 'idle', 'running'):
+        return public_narration(raw)
+    try:
+        known = {name: raw.get(name) for name in NarrationPlan.model_fields if name in raw}
+        plan = NarrationPlan.model_validate(known)
+    except ValidationError:
+        return public_narration(raw)
+    return public_narration(_scrub_loaded(project_id, plan).model_dump())
 
 
 def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
@@ -1986,7 +2130,7 @@ def _synthesize_plan(project_id: str, plan: NarrationPlan, run_id: str) -> Narra
 
 def run_synthesize_job(project_id: str, run_id: str) -> None:
     try:
-        plan = _load_plan(project_id)
+        plan = _scrub_loaded(project_id, _load_plan(project_id))
         if plan.run_id and plan.run_id != run_id and plan.status == 'synthesizing':
             return
         ready = _synthesize_plan(project_id, plan, run_id)
@@ -2051,7 +2195,7 @@ def _pieces(plan: NarrationPlan) -> tuple[list[TimedPiece], list[str | None]]:
 def run_render_job(project_id: str, run_id: str) -> None:
     from backend.services.studio import jobs, store
     try:
-        plan = _load_plan(project_id)
+        plan = _scrub_loaded(project_id, _load_plan(project_id))
         if not any(segment.audio_rel for segment in plan.segments):
             plan = _synthesize_plan(project_id, plan, run_id)
         plan.status = 'rendering'

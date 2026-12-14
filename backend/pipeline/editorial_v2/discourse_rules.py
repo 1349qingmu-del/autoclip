@@ -519,6 +519,10 @@ _TRAD_TO_SIMP_PAIRS: tuple[tuple[str, str], ...] = (
     ("並", "并"), ("係", "系"), ("麼", "么"), ("榮", "荣"),
     ("紹", "绍"), ("爺", "爷"), ("鬥", "斗"), ("滾", "滚"), ("洩", "泄"), ("繫", "系"),
     ("譽", "誉"),
+    # Common characters the earlier table skipped. Each maps one way.
+    ("稅", "税"), ("悅", "悦"), ("恆", "恒"), ("傑", "杰"), ("偉", "伟"),
+    ("倫", "伦"), ("彥", "彦"), ("亞", "亚"), ("佈", "布"), ("佔", "占"),
+    ("餘", "余"), ("僱", "雇"), ("傢", "家"), ("夥", "伙"), ("週", "周"),
 )
 
 _TRAD_TO_SIMP_TABLE = str.maketrans({t: s for t, s in _TRAD_TO_SIMP_PAIRS if t != s})

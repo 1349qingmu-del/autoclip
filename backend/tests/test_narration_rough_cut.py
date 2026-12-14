@@ -1353,6 +1353,102 @@ def test_saved_script_and_segments_are_cleaned_and_long_drafts_render():
     assert draft.scenes[-1].end == scenes[-1].end
 
 
+def test_actions_outlines_repeats_and_saved_plans():
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    from backend.services.studio.narration import (
+        NarrationPlan, NarrationSegment, _finalize_spoken, _prepare_draft, _scrub_plan,
+    )
+    assert to_simplified_zh('季稅央威大') == '季税央威大'
+    assert to_simplified_zh('恆偉悅傑') == '恒伟悦杰'
+    assert _prepare_draft('转头看向阿妍 阿妍，你可要好好照顾小院。', 800)[0] == '阿妍，你可要好好照顾小院。'
+    assert _prepare_draft('转向蓝秘书 蓝秘书，你也要多关照小院。', 800)[0] == '蓝秘书，你也要多关照小院。'
+    assert _prepare_draft('站起身来，踱步到餐桌前 哎呀，这鱼可真不错。', 800)[0] == '哎呀，这鱼可真不错。'
+    assert _prepare_draft('拿起筷子夹了一块鱼肉 多多，你来。', 800)[0] == '多多，你来。'
+    assert _prepare_draft('温柔地看着多多 你长大了。', 800)[0] == '你长大了。'
+    assert _prepare_draft('第二天 她离开了家。', 800)[0] == '第二天 她离开了家。'
+    assert _prepare_draft('淡淡一笑，不再说话。', 800)[0] == '淡淡一笑，不再说话。'
+    assert _prepare_draft('如果你不愿意，我也可以帮你。', 800)[0] == '如果你不愿意，我也可以帮你。'
+    kept_offer = _prepare_draft('她终于说出了心里话。\n如果你有时间，我也可以陪你。', 800)[0]
+    assert '她终于说出了心里话' in kept_offer and '如果你有时间，我也可以陪你' in kept_offer
+    assert _finalize_spoken('【旁白】：故事开始了。') == '故事开始了。'
+    assert '微' not in _prepare_draft('微\n好了，我们继续吧。', 800)[0]
+    assert _prepare_draft('语气中带着一丝责备', 800)[0] == ''
+    repeated = _prepare_draft(
+        '好了，我们继续吧。\n她把信收好。\n好了，我们继续吧。\n好了，我们继续吧。',
+        800,
+    )[0]
+    assert repeated.count('好了，我们继续吧') == 1
+    assert '她把信收好' in repeated
+
+    outline = '\n'.join([
+        '主要人物与关系',
+        '情节与主题',
+        '教育与独立',
+        '她似乎早就知道了，这可能是一种暗示。',
+        '家庭责任与情感',
+        '家族权力与关系',
+        '这似乎又暗示了另一层意思。',
+    ])
+    cleaned = _prepare_draft(outline, 800)[0]
+    assert '主要人物与关系' not in cleaned and '情节与主题' not in cleaned
+    assert '似乎' in cleaned
+    entries = [
+        {'start': 0, 'end': 4, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 30, 'text': '密码是她自己设计的'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=30, start_row=1, end_row=1, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=30)
+    prose = '她被人砸晕后醒了过来，后来发现密码是她自己设计的。她把这件事讲完了，没有再回头。'
+    prompts: list[str] = []
+
+    def prefer_speech(prompt: str) -> str:
+        prompts.append(prompt)
+        if '不要提纲' in prompt:
+            raise AssertionError('spoken retry is only when every draft is an outline')
+        if '直接输出正文' in prompt:
+            return outline
+        return prose
+
+    ranked = build_narration_plan(story, entries, llm=prefer_speech, target_duration=20, language='zh')
+    assert '砸晕' in ranked.script
+    assert '主要人物' not in ranked.script
+    prompts.clear()
+
+    def only_outline(prompt: str) -> str:
+        prompts.append(prompt)
+        return outline
+
+    saved = build_narration_plan(story, entries, llm=only_outline, target_duration=20, language='zh')
+    assert '主要人物与关系' not in saved.script and '情节与主题' not in saved.script
+    assert '似乎' in saved.script
+    assert '提纲' in saved.message
+    assert sum(1 for prompt in prompts if '不要提纲' in prompt) == 1
+
+    junk_segments = [
+        NarrationSegment(id='n1', beat_id='r0', audio_mode='narration', text='微', start=0, end=1, play_start=0, play_end=1),
+        NarrationSegment(id='n2', beat_id='r1', audio_mode='narration', text='语气中带着一丝责备', start=1, end=2, play_start=1, play_end=2),
+        NarrationSegment(id='n3', beat_id='r2', audio_mode='narration', text='转头看向阿妍 阿妍，你可要好好照顾小院。', start=2, end=4, play_start=2, play_end=4),
+        NarrationSegment(id='n4', beat_id='r3', audio_mode='narration', text='季稅央威大回来了。', start=4, end=6, play_start=4, play_end=6, audio_rel='narration/audio/n4.mp3'),
+        NarrationSegment(id='n5', beat_id='r4', audio_mode='narration', text='【旁白】：故事开始了。', start=6, end=8, play_start=6, play_end=8),
+    ]
+    old = NarrationPlan(status='completed', script='季稅央威大回来了。', segments=junk_segments, message='解说方案已生成')
+    scrubbed, changed = _scrub_plan(old, simplified=True)
+    assert changed
+    joined = '\n'.join(segment.text for segment in scrubbed.segments)
+    assert '微' not in joined and '语气中带着' not in joined
+    assert '阿妍，你可要好好照顾小院' in joined
+    assert '季税央威大回来了' in joined and '稅' not in joined
+    assert '故事开始了' in joined and '：' not in joined.split('故事')[0]
+    assert all(not segment.audio_rel for segment in scrubbed.segments)
+    edited = old.model_copy(update={'message': '解说已更新'})
+    untouched, edited_changed = _scrub_plan(edited, simplified=True)
+    assert edited_changed is False
+    assert untouched.segments[3].text == '季稅央威大回来了。'
+
+
 def test_request_rejects_unknown_fields():
     with pytest.raises(Exception):
         NarrationRequest(style='compact_recap', target_duration=60, order='chronological', voice='zh-CN-YunxiNeural', speed=1, extra=True)
