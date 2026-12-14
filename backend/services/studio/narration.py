@@ -732,11 +732,11 @@ _DIRECTION_HINTS = (
 )
 # A short token at the start of a line, then a colon. Most of these are narration, not speakers.
 _SPEAKER_LABEL = re.compile(
-    r'^(?:【([\u4e00-\u9fffA-Za-z]{1,6})】|「([\u4e00-\u9fffA-Za-z]{1,6})」|([\u4e00-\u9fffA-Za-z]{1,6}))\s*[:：]\s*'
+    r'^(?:【([\u4e00-\u9fffA-Za-z]{1,6})】|「([\u4e00-\u9fffA-Za-z]{1,6})」|([\u4e00-\u9fffA-Za-z]{1,6}))\s*[:：﹕∶]\s*'
 )
 _NARRATION_OPENERS = frozenset({
     '注意', '结果', '问题来了', '没想到', '原来', '记住', '可是', '真相', '与此同时',
-    '旁白', '她说', '他说', '我说', '你说',
+    '旁白', '她说', '他说', '我说', '你说', '其实',
 })
 _TASK_WORDS = ('版本', '上一稿', '上一版', '优化后', '润色', '改写', '调整')
 _TASK_ADDRESS = ('以下是', '如下', '我', '您', '你的需求')
@@ -834,11 +834,29 @@ def _strip_markdown(text: str) -> str:
     return '\n'.join(lines)
 
 
+def _strip_speech_manner_colon(line: str) -> str:
+    """温柔地说道：小院，你别怕。 keeps the words after the colon."""
+    return re.sub(
+        r'^(?:[\u4e00-\u9fff]{1,3}地|[\u4e00-\u9fff]{1,2}着|大声|轻声|高声|低声|小声)'
+        r'(?:说道|问道|喊道|答道|说|问|喊|答|道)\s*[:：﹕∶]\s*',
+        '',
+        line,
+        count=1,
+    )
+
+
 def _finalize_spoken(text: str) -> str:
+    """Last pass on a segment, including a 我： that was not at the start of a source line."""
     cleaned = _EMOJI.sub('', text or '')
     cleaned = re.sub(r'[#`]+', '', cleaned)
     cleaned = re.sub(r'\*\*?', '', cleaned)
-    return cleaned.strip()
+    lines: list[str] = []
+    for line in cleaned.splitlines():
+        line = _strip_speech_manner_colon(line.strip())
+        line = re.sub(r'^(?:我|你|他|她)\s*[:：﹕∶]\s*', '', line)
+        if line:
+            lines.append(line)
+    return '\n'.join(lines).strip()
 
 
 def _label_parts(line: str) -> tuple[str, bool] | None:
@@ -851,7 +869,11 @@ def _label_parts(line: str) -> tuple[str, bool] | None:
     return name, bracketed
 
 
-_LABEL_VERBS = ('说', '告诉', '问', '写着', '留下', '喊', '道')
+_LABEL_VERBS = (
+    '说', '告诉', '问', '写着', '留下', '喊', '道', '宣布', '叮嘱', '转向',
+    '响了', '贴着', '来到', '响起',
+)
+_PRONOUNS = frozenset({'我', '你', '他', '她'})
 
 
 def _blocked_opener(name: str) -> bool:
@@ -871,25 +893,35 @@ def _bare_speaker_name(name: str) -> bool:
     return not any(verb in name for verb in _LABEL_VERBS)
 
 
-def _dialogue_like(rest: str) -> bool:
-    """The words after a colon sound like a spoken line, not a narration sentence."""
-    text = (rest or '').strip()
-    if not text:
-        return False
-    if text[0] in '「"『“':
-        return True
-    if re.match(r'^(我|你|嗯|啊|呀|好|不|谢)', text):
-        return True
-    return spoken_len(text) <= 12 and not re.match(r'^(她|他)', text)
+def _repeated_bare_labels(text: str) -> set[str]:
+    """A name used as a colon label on two or more lines is a character, not narration."""
+    counts: dict[str, int] = {}
+    for line in (text or '').splitlines():
+        parts = _label_parts(_strip_speech_manner_colon(line.strip()))
+        if not parts:
+            continue
+        name, _bracketed = parts
+        if name in _PRONOUNS or not _bare_speaker_name(name):
+            continue
+        counts[name] = counts.get(name, 0) + 1
+    return {name for name, count in counts.items() if count >= 2}
 
 
 def _strip_speaker_labels(text: str, names: set[str] | None = None, source: str = '') -> tuple[str, int]:
-    """Drop script speakers. Keep 注意：/结果：/她说： and other narration openers."""
+    """Drop a colon label only for a pronoun or a known character name.
+
+    主持人宣布： and 其实： stay. A name counts when it is in the story or the
+    subtitles, or the draft uses it as a label more than once.
+    """
     known = names or set()
+    repeated = _repeated_bare_labels(text)
     kept: list[str] = []
     removed = 0
-    for line in (text or '').splitlines():
-        stripped = line.strip()
+    for raw_line in (text or '').splitlines():
+        original = raw_line.strip()
+        stripped = _strip_speech_manner_colon(original)
+        if stripped != original:
+            removed += 1
         parts = _label_parts(stripped)
         if not parts:
             if stripped:
@@ -897,23 +929,36 @@ def _strip_speaker_labels(text: str, names: set[str] | None = None, source: str 
             continue
         name, bracketed = parts
         rest = _SPEAKER_LABEL.sub('', stripped, count=1)
-        parenthetical = bool(re.match(r'[（(]', rest))
-        drop = False
         # 旁白： stays. 【旁白】： is a script cue and still goes.
-        # A single 小院：/我： goes when the rest is dialogue, or the name is in the story.
+        # 我： / 你： go. A one-off unknown name stays.
+        drop = False
         if bracketed:
             drop = True
-        elif _bare_speaker_name(name):
-            named = name in known or (len(name) >= 2 and name not in {'她', '他'} and name in (source or ''))
-            if named or parenthetical or _dialogue_like(rest):
-                drop = True
+        elif name in _PRONOUNS or (
+            _bare_speaker_name(name) and (
+                name in known or name in repeated or (len(name) >= 2 and name in (source or ''))
+            )
+        ):
+            drop = True
         if drop:
             removed += 1
             if rest:
                 kept.append(rest)
-        else:
+        elif stripped:
             kept.append(stripped)
-    return '\n'.join(kept), removed
+    joined = '\n'.join(kept)
+    # A label can also start the next sentence on the same line.
+    pieces = re.split(r'(?<=[。！？!?])', joined)
+    cleaned: list[str] = []
+    for piece in pieces:
+        match = re.match(r'^(\s*)(.*)$', piece, re.S)
+        lead, rest = match.group(1), match.group(2) if match else ('', piece)
+        stripped = _strip_speech_manner_colon(rest)
+        newer = re.sub(r'^(?:我|你|他|她)\s*[:：﹕∶]\s*', '', stripped)
+        if newer != rest:
+            removed += 1
+        cleaned.append(lead + newer)
+    return ''.join(cleaned), removed
 
 
 def _replace_asterisk_span(inner: str, *, whole_line: bool) -> str:
@@ -977,6 +1022,9 @@ def _is_bare_action_line(line: str) -> bool:
         return False
     if re.search(r'[，,、：:；;]', raw):
         return False
+    # 小院轻声说 is a short sentence. A bare cue has no name in front of it.
+    if re.search(r'[\u4e00-\u9fff]{2}(?:轻声|小声|低声|高声|大声)?[说问喊答道]$', text):
+        return False
     return text in _BARE_ACTIONS or _is_direction(text)
 
 
@@ -988,7 +1036,12 @@ def _is_speech_manner_line(line: str) -> bool:
         return False
     if re.search(r'[，,、：:；;]', raw):
         return False
-    return bool(re.fullmatch(r'(?:[\u4e00-\u9fff]{1,4}(?:地|着)?)?(?:说道|问道|喊道|答道|说|问|喊|答|道)', text))
+    # 小院轻声说 is a sentence, not a manner cue. The cue needs 地/着 or 大声/轻声.
+    return bool(re.fullmatch(
+        r'(?:[\u4e00-\u9fff]{1,3}地|[\u4e00-\u9fff]{1,2}着|大声|轻声|高声|低声|小声)'
+        r'(?:说道|问道|喊道|答道|说|问|喊|答|道)',
+        text,
+    ))
 
 
 def _is_lead_meta(line: str) -> bool:
@@ -1557,7 +1610,14 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
             return
         plan = _with_preview_timeline(plan, _source_duration(project_id) or None)
         stored = _safe_plan(project_id)
-        plan = plan.model_copy(update={key: getattr(stored, key) for key in _BLUR_KEYS})
+        kept_blur = {key: getattr(stored, key) for key in _BLUR_KEYS}
+        if stored.blur_source == 'detected' and stored.blur_applied_height > 0.02:
+            kept_blur.update(
+                blur_source='detected',
+                blur_applied_top=stored.blur_applied_top,
+                blur_applied_height=stored.blur_applied_height,
+            )
+        plan = plan.model_copy(update=kept_blur)
         plan.run_id = run_id
         plan.status = 'completed'
         plan.progress = 100
@@ -1588,6 +1648,10 @@ def start_narration(project_id: str, request: NarrationRequest) -> dict[str, Any
             blur_subtitles=request.blur_subtitles, blur_custom=request.blur_custom,
             blur_top=request.blur_top, blur_height=request.blur_height,
         ).model_dump()
+        if current.get('blur_source') == 'detected' and float(current.get('blur_applied_height') or 0) > 0.02:
+            fresh['blur_source'] = 'detected'
+            fresh['blur_applied_top'] = current.get('blur_applied_top') or 0
+            fresh['blur_applied_height'] = current.get('blur_applied_height') or 0
         data['narration'] = {**fresh, 'instance': store.INSTANCE, 'updated_at': store.now()}
         return data['narration']
 
@@ -1606,7 +1670,7 @@ def start_narration(project_id: str, request: NarrationRequest) -> dict[str, Any
 def _blur_changes(plan: NarrationPlan, body: NarrationUpdate) -> dict[str, Any]:
     if body.blur_subtitles is None and body.blur_custom is None:
         return {}
-    changes: dict[str, Any] = {'blur_message': '', 'blur_source': ''}
+    changes: dict[str, Any] = {'blur_message': ''}
     if body.blur_subtitles is not None:
         changes['blur_subtitles'] = body.blur_subtitles
     if body.blur_custom is True:
@@ -1782,10 +1846,12 @@ def run_render_job(project_id: str, run_id: str) -> None:
         voice_paths = [(root / rel) if rel else None for rel in rels]
         output = root / 'narration' / 'rough.mp4'
         manual = (plan.blur_top, plan.blur_height) if plan.blur_custom and plan.blur_top is not None and plan.blur_height is not None else None
+        previous = (plan.blur_applied_top, plan.blur_applied_height) if plan.blur_source == 'detected' and plan.blur_applied_height > 0.02 else None
         rendered = render_narrated_video(
             video, pieces, voice_paths, output,
             subtitle_blur=plan.blur_subtitles,
             subtitle_band=manual,
+            previous_band=previous,
         )
         plan.blur_source = rendered.get('blur_source') or ''
         plan.blur_applied_top = float(rendered.get('blur_top') or 0)

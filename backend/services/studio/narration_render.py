@@ -295,12 +295,13 @@ def render_narrated_video(
     has_source_audio: bool | None = None,
     subtitle_blur: bool = True,
     subtitle_band: tuple[float, float] | None = None,
+    previous_band: tuple[float, float] | None = None,
 ) -> dict:
     """Encode one continuous narrated cut. Raises UserFacingError on failure.
 
     Burned-in subtitles are blurred by default. `subtitle_band` is a manual
     (top, height) in fractions of the frame; without it the band is detected,
-    and a bottom strip is used when detection does not find one.
+    and a lower strip is used when detection does not find one and no earlier band exists.
     """
     from backend.services.studio.audio import has_audio
     from backend.services.video_encoder import h264_args, run_with_fallback
@@ -328,6 +329,7 @@ def render_narrated_video(
         custom=subtitle_band is not None,
         top=None if subtitle_band is None else subtitle_band[0],
         height=None if subtitle_band is None else subtitle_band[1],
+        previous=None if subtitle_band is not None else previous_band,
     )
     graph = compile_mix(
         pieces,

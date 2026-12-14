@@ -71,10 +71,11 @@ def test_detection_falls_back_when_nothing_stable_is_a_subtitle():
     assert detect_subtitle_band(busy) is None
     fallback = fallback_band()
     assert fallback.source == 'fallback'
-    assert fallback.top >= 0.65
-    assert fallback.top + fallback.height > 0.9
+    assert fallback.top == pytest.approx(0.60, abs=0.01)
+    assert fallback.top + fallback.height == pytest.approx(0.78, abs=0.01)
+    assert fallback.top + fallback.height < 0.85
     assert FALLBACK_MESSAGE in fallback.message
-    assert '画面底部' in fallback.message
+    assert '画面偏下' in fallback.message
     assert BLUR_SIGMA >= 20
 
 
@@ -96,6 +97,40 @@ def _strike(image: Image.Image, y0: int, y1: int) -> None:
     for y in range(y0, y1):
         for x in range(24, 156):
             pixels[x, y] = 248 if (x // 3) % 2 == 0 else 8
+
+
+def test_a_minority_of_frames_still_finds_the_subtitle():
+    """Twelve shots, and the burned-in line is only on four of them.
+
+    A median across every frame never peaks, and dropping any one frame
+    still leaves the line in the minority. The band should still be found.
+    """
+    frames = [_text_band(seed, band=False) for seed in range(12)]
+    for index in (1, 4, 7, 10):
+        frames[index] = _text_band(index, band=True)
+    found = detect_subtitle_band(frames)
+    assert found is not None
+    assert found.source == 'detected'
+    assert found.top * 280 <= 214
+    assert (found.top + found.height) * 280 >= 236
+    assert found.top < 0.80
+    assert found.top + found.height < 0.95
+
+
+def test_failed_detection_reuses_the_previous_band(tmp_path):
+    from backend.services.studio.subtitle_blur import resolve_subtitle_band
+    missing = tmp_path / 'missing.mp4'
+    reused = resolve_subtitle_band(missing, [], enabled=True, previous=(0.64, 0.12))
+    assert reused is not None
+    assert reused.source == 'detected'
+    assert reused.top == pytest.approx(0.64, abs=0.02)
+    assert reused.height == pytest.approx(0.12, abs=0.02)
+    assert '沿用' in reused.message
+    fresh = resolve_subtitle_band(missing, [], enabled=True, previous=None)
+    assert fresh is not None
+    assert fresh.source == 'fallback'
+    assert fresh.top == pytest.approx(0.60, abs=0.01)
+    assert fresh.top + fresh.height == pytest.approx(0.78, abs=0.01)
 
 
 def test_one_long_segment_still_samples_many_frames():

@@ -1041,7 +1041,9 @@ def test_chat_wrapping_openers_and_numbers_stay_in_the_narration():
         assert line in kept_text
     assert _prepare_draft('#1 她回来了。', 800)[0] == '她回来了。'
     assert _prepare_draft('小院：我回来了。', 800, {'小院'})[0] == '我回来了。'
-    assert _prepare_draft('小院：我知道了。', 800)[0] == '我知道了。'
+    assert _prepare_draft('小院：我知道了。', 800)[0] == '小院：我知道了。'
+    assert _prepare_draft('小院：我知道了。', 800, source='小院把信收好')[0] == '我知道了。'
+    assert _prepare_draft('小院：我回来了。\n小院：我知道了。', 800)[0] == '我回来了。\n我知道了。'
     assert _prepare_draft('我：你好。', 800)[0] == '你好。'
     assert _prepare_draft('以下是她最后的选择。\n她离开了家。', 800)[0].startswith('以下是她最后的选择。')
     assert '以上就是全部的真相。' in _prepare_draft('故事要从这里说起。\n以上就是全部的真相。', 800)[0]
@@ -1132,6 +1134,33 @@ def test_subtitle_dumps_chat_and_longer_duplicates():
     assert manners == '她开口了。'
     assert '她沉默了' in _prepare_draft('她沉默了\n她低头不语', 800)[0]
     assert '她低头不语' in _prepare_draft('她沉默了\n她低头不语', 800)[0]
+    narration_colons = [
+        '主持人宣布：比赛开始。',
+        '妈妈叮嘱她：路上小心。',
+        '镜头转向窗外：雪下了一整夜。',
+        '手机响了：是妈妈打来的。',
+        '门上贴着：禁止入内。',
+        '其实：她早就知道了。',
+        '时间来到：五年后。',
+        '旁白声响起：五年后。',
+        '小院轻声说',
+    ]
+    colon_text = _prepare_draft('\n'.join(narration_colons), 800)[0]
+    for line in narration_colons:
+        assert line in colon_text
+    manner = _prepare_draft('温柔地说道：小院，你别怕。', 800)[0]
+    assert manner == '小院，你别怕。'
+    assert '温柔地说道' not in manner
+    labeled = _prepare_draft(
+        '我： 阿妍啊，你妈妈当年也是个坚强的女子。我： 这个家啊，真是一言难尽。',
+        800,
+    )[0]
+    assert '我：' not in labeled and '我:' not in labeled
+    assert '阿妍啊，你妈妈当年也是个坚强的女子。' in labeled
+    assert '这个家啊，真是一言难尽。' in labeled
+    from backend.services.studio.narration import _finalize_spoken
+    assert _finalize_spoken('我： 阿妍啊，你妈妈当年也是个坚强的女子。') == '阿妍啊，你妈妈当年也是个坚强的女子。'
+    assert _finalize_spoken('温柔地说道：小院，你别怕。') == '小院，你别怕。'
 
     chat = (
         '我就是季家太奶奶。我看到你对季稅央威大和抖抖小姐的互动很感兴趣。'

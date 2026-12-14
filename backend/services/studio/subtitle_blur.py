@@ -21,9 +21,11 @@ logger = logging.getLogger(__name__)
 # Gaussian sigma in pixels. At 1080-wide frames a line of Chinese is about
 # 50–80px tall; sigma 24 turns those strokes into a soft blob.
 BLUR_SIGMA = 24
-FALLBACK_TOP = 0.70
-FALLBACK_HEIGHT = 0.26
-FALLBACK_MESSAGE = '没有找准原字幕的位置，已先模糊画面底部。如果字还看得见，可以调整位置和高度。'
+# Vertical short-drama burns sit around 64%–74% of the frame, often on two lines.
+FALLBACK_TOP = 0.60
+FALLBACK_HEIGHT = 0.18
+FALLBACK_MESSAGE = '没有找准原字幕的位置，已先模糊画面偏下的一条。如果字还看得见，可以调整位置和高度。'
+REUSED_MESSAGE = '这一版没有重新找准字幕，已沿用上次找到的位置。'
 MANUAL_MESSAGE = '已按你调的位置模糊原字幕。'
 
 
@@ -121,12 +123,49 @@ def _gap(left: tuple[int, int, float], right: tuple[int, int, float]) -> int:
     return 0
 
 
+def _frame_subtitle_window(scores: list[float]) -> tuple[int, int, int] | None:
+    """This frame's subtitle extent, or None. Other frames do not vote it down."""
+    height = len(scores)
+    if height < 8:
+        return None
+    ordered = sorted(scores)
+    background = ordered[height // 2]
+    y0, y1 = int(height * 0.48), min(height, int(height * 0.90))
+    if y1 <= y0:
+        return None
+    peak = max(scores[y0:y1])
+    # A burned-in line is a local peak. It does not have to win the median of every sample.
+    if peak < 0.10 or peak < background * 1.45 + 0.03:
+        return None
+    cutoff = max(0.08, background + (peak - background) * 0.40)
+    min_run = max(2, int(height * 0.01))
+    max_run = max(min_run + 1, int(height * 0.10))
+    runs = [
+        run for run in _row_runs(scores, cutoff, min_run, max_run)
+        if y0 <= (run[0] + run[1]) / 2 <= y1
+    ]
+    if not runs:
+        return None
+    # Burned-in lines on these dramas sit around 60%–80%. A brighter edge elsewhere
+    # in the same frame should not hide that line.
+    preferred = [
+        run for run in runs
+        if height * 0.56 <= (run[0] + run[1]) / 2 <= height * 0.84
+    ]
+    anchor = max(preferred or runs, key=lambda run: run[2])
+    line_height = max(min_run, anchor[1] - anchor[0])
+    near = max(int(line_height * 1.8), int(height * 0.02))
+    close = [run for run in runs if _gap(run, anchor) <= near]
+    return min(run[0] for run in close), max(run[1] for run in close), line_height
+
+
 def detect_subtitle_band(frames: list[Image.Image]) -> SubtitleBand | None:
     """Return the stable text band, or None when the frames do not agree.
 
-    Each frame keeps its own subtitle extent. A second line that shows up in
-    only some frames is still included. One line is then padded to about 2.3
-    line-heights so the glyph edges blur too, without covering the picture.
+    Each frame is scored on its own. Frames without a subtitle do not erase
+    the ones that have one, which is what a median across a multi-scene cut did.
+    A second line is kept when it sits next to the first. One line is padded
+    to about 2.3 line-heights.
     """
     if len(frames) < 2:
         return None
@@ -134,53 +173,39 @@ def detect_subtitle_band(frames: list[Image.Image]) -> SubtitleBand | None:
     height = len(scored[0])
     if height < 8 or any(len(row) != height for row in scored):
         return None
-    median: list[float] = []
-    for y in range(height):
-        column = sorted(row[y] for row in scored)
-        median.append(column[len(column) // 2])
-    ordered = sorted(median)
-    background = ordered[len(ordered) // 2]
-    peak = max(median)
-    if peak < 0.18 or peak < background * 2.2 + 0.08:
+    windows = [window for window in (_frame_subtitle_window(scores) for scores in scored) if window]
+    if len(windows) < 2:
         return None
-    cutoff = max(0.12, background + (peak - background) * 0.45)
-    min_run = max(2, int(height * 0.018))
-    max_run = int(height * 0.22)
-    anchor_runs = _row_runs(median, cutoff, min_run, max_run)
-    if not anchor_runs:
+    # Group frames whose text sits on the same rows. Shots without a subtitle,
+    # or with a moving edge, do not cancel the frames that agree.
+    clusters: list[list[tuple[int, int, int]]] = []
+    for window in windows:
+        center = (window[0] + window[1]) / 2
+        placed = False
+        for group in clusters:
+            anchor = sorted((item[0] + item[1]) / 2 for item in group)[len(group) // 2]
+            if abs(center - anchor) <= height * 0.045:
+                group.append(window)
+                placed = True
+                break
+        if not placed:
+            clusters.append([window])
+    def _cluster_rank(group: list[tuple[int, int, int]]) -> tuple[int, float]:
+        center = sorted((item[0] + item[1]) / 2 for item in group)[len(group) // 2]
+        return (len(group), -abs(center - height * 0.70))
+    cluster = max(clusters, key=_cluster_rank)
+    if len(cluster) < 2:
         return None
-    anchor = max(anchor_runs, key=lambda run: run[2])
-    per_frame = [_row_runs(scores, cutoff, min_run, max_run) for scores in scored]
-    anchor_height = max(min_run, anchor[1] - anchor[0])
-    # A second subtitle line sits about a line below the first, not half a frame away.
-    near = max(int(anchor_height * 1.6), int(height * 0.02))
-    line_heights = [anchor_height]
-    for runs in per_frame:
-        for run in runs:
-            if _gap(run, anchor) <= near:
-                line_heights.append(max(min_run, run[1] - run[0]))
-    line_height = sorted(line_heights)[len(line_heights) // 2]
-    near = max(near, int(line_height * 1.6))
-    extents: list[tuple[int, int]] = []
-    for runs in per_frame:
-        close = [run for run in runs if _gap(run, anchor) <= near]
-        if not close:
-            continue
-        extents.append((min(run[0] for run in close), max(run[1] for run in close)))
-    if not extents:
-        return None
-    # Union of the frames that actually show subtitle strokes, so a second line
-    # is kept even when the median row never lights up.
-    band_start = min(item[0] for item in extents)
-    band_end = max(item[1] for item in extents)
-    # 0.65 of a line above and below turns one line into about 2.3 line-heights.
+    band_start = min(window[0] for window in cluster)
+    band_end = max(window[1] for window in cluster)
+    line_height = sorted(window[2] for window in cluster)[len(cluster) // 2]
     pad = max(2, int(round(line_height * 0.65)))
     band_start = max(0, band_start - pad)
     band_end = min(height, band_end + pad)
     minimum = max(pad * 2 + line_height, int(round(line_height * 2.3)))
     if band_end - band_start < minimum:
-        mid = (band_start + band_end) / 2
-        band_start = int(round(mid - minimum / 2))
+        center = (band_start + band_end) / 2
+        band_start = int(round(center - minimum / 2))
         band_end = band_start + minimum
         if band_start < 0:
             band_end = min(height, band_end - band_start)
@@ -190,15 +215,9 @@ def detect_subtitle_band(frames: list[Image.Image]) -> SubtitleBand | None:
             band_end = height
     cap = int(height * 0.28)
     if band_end - band_start > cap:
-        mid = (band_start + band_end) // 2
-        band_start = int(mid - cap / 2)
-        band_end = band_start + cap
-        if anchor[0] < band_start:
-            band_start = max(0, anchor[0] - pad)
-            band_end = min(height, band_start + cap)
-        if anchor[1] > band_end:
-            band_end = min(height, anchor[1] + pad)
-            band_start = max(0, band_end - cap)
+        center = (band_start + band_end) // 2
+        band_start = int(center - cap / 2)
+        band_end = min(height, band_start + cap)
     top, band_height = clamp_band(band_start / height, (band_end - band_start) / height)
     return SubtitleBand(top, band_height, 'detected', detected_message(top, band_height))
 
@@ -271,6 +290,7 @@ def resolve_subtitle_band(
     custom: bool = False,
     top: float | None = None,
     height: float | None = None,
+    previous: tuple[float, float] | None = None,
 ) -> SubtitleBand | None:
     """The band to blur, or None when the user turned blurring off."""
     if not enabled:
@@ -285,6 +305,11 @@ def resolve_subtitle_band(
     except (OSError, subprocess.SubprocessError, ValueError):
         logger.info('subtitle band detection failed')
         found = None
-    if found is None:
-        logger.info('subtitle band fell back to the bottom strip')
-    return found or fallback_band()
+    if found is not None:
+        return found
+    if previous is not None and previous[1] > 0.02:
+        reused_top, reused_height = clamp_band(previous[0], previous[1])
+        logger.info('subtitle band reused previous detection')
+        return SubtitleBand(reused_top, reused_height, 'detected', REUSED_MESSAGE)
+    logger.info('subtitle band fell back to the lower strip')
+    return fallback_band()
