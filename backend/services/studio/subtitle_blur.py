@@ -204,25 +204,36 @@ def detect_subtitle_band(frames: list[Image.Image]) -> SubtitleBand | None:
 
 
 def sample_times(pieces) -> list[float]:
-    """A few instants inside the footage this cut actually shows."""
-    times: list[float] = []
+    """Eight or twelve instants spread across the footage this cut uses.
+
+    One long segment used to yield only two frames, so a two-line subtitle
+    was missed and the blur fell back to the bottom band.
+    """
+    spans: list[tuple[float, float]] = []
     for piece in pieces:
         start = float(getattr(piece, 'play_start', 0) or 0)
         end = float(getattr(piece, 'play_end', start) or start)
-        span = end - start
-        if span <= 0.25:
-            times.append(max(0.0, start))
-        else:
-            times.append(start + span * 0.3)
-            times.append(max(0.0, end - min(0.4, span * 0.25)))
+        if end > start + 0.05:
+            spans.append((start, end))
+    if not spans:
+        return [0.0]
+    total = sum(end - start for start, end in spans)
+    count = 12 if total >= 20 else 8
+    times: list[float] = []
+    for index in range(count):
+        target = total * (index + 0.5) / count
+        covered = 0.0
+        for start, end in spans:
+            duration = end - start
+            if covered + duration + 1e-6 >= target:
+                times.append(round(min(end - 0.05, max(start, start + (target - covered))), 3))
+                break
+            covered += duration
     picked: list[float] = []
     for ts in times:
         if all(abs(ts - prev) > 0.15 for prev in picked):
-            picked.append(round(ts, 3))
-    if len(picked) <= 8:
-        return picked
-    step = (len(picked) - 1) / 7
-    return [picked[round(index * step)] for index in range(8)]
+            picked.append(ts)
+    return picked or [round(spans[0][0], 3)]
 
 
 def sample_frames(video: Path, times: list[float], *, width: int = 240) -> list[Image.Image]:
@@ -230,7 +241,7 @@ def sample_frames(video: Path, times: list[float], *, width: int = 240) -> list[
 
     ffmpeg = get_ffmpeg_path()
     frames: list[Image.Image] = []
-    for ts in times[:8]:
+    for ts in times[:12]:
         try:
             proc = subprocess.run(
                 [

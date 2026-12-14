@@ -851,6 +851,9 @@ def _label_parts(line: str) -> tuple[str, bool] | None:
     return name, bracketed
 
 
+_LABEL_VERBS = ('说', '告诉', '问', '写着', '留下', '喊', '道')
+
+
 def _blocked_opener(name: str) -> bool:
     if name in _NARRATION_OPENERS:
         return True
@@ -859,6 +862,13 @@ def _blocked_opener(name: str) -> bool:
     if re.fullmatch(r'.{1,5}后', name):
         return True
     return False
+
+
+def _bare_speaker_name(name: str) -> bool:
+    """A script label is only a name or pronoun, not 医生告诉她 or 时间."""
+    if not name or _blocked_opener(name) or name in {'时间', '地点'}:
+        return False
+    return not any(verb in name for verb in _LABEL_VERBS)
 
 
 def _dialogue_like(rest: str) -> bool:
@@ -893,7 +903,7 @@ def _strip_speaker_labels(text: str, names: set[str] | None = None, source: str 
         # A single 小院：/我： goes when the rest is dialogue, or the name is in the story.
         if bracketed:
             drop = True
-        elif not _blocked_opener(name):
+        elif _bare_speaker_name(name):
             named = name in known or (len(name) >= 2 and name not in {'她', '他'} and name in (source or ''))
             if named or parenthetical or _dialogue_like(rest):
                 drop = True
@@ -940,7 +950,7 @@ def _strip_stage_directions(text: str) -> str:
         stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
         stripped = re.sub(r'\(([^)\n]{0,40})\)', paren, stripped)
         stripped = _strip_leading_directions(stripped)
-        if _is_bare_action_line(stripped):
+        if _is_bare_action_line(stripped) or _is_speech_manner_line(stripped):
             continue
         if not re.search(r'[\u4e00-\u9fffA-Za-z0-9]', stripped):
             continue
@@ -968,6 +978,17 @@ def _is_bare_action_line(line: str) -> bool:
     if re.search(r'[，,、：:；;]', raw):
         return False
     return text in _BARE_ACTIONS or _is_direction(text)
+
+
+def _is_speech_manner_line(line: str) -> bool:
+    """A whole line that is only how someone speaks: 温柔地说道, 笑着说."""
+    raw = (line or '').strip()
+    text = raw.strip('。！？!?')
+    if not text or spoken_len(text) > 8 or re.match(r'^(她|他|我|你)', text):
+        return False
+    if re.search(r'[，,、：:；;]', raw):
+        return False
+    return bool(re.fullmatch(r'(?:[\u4e00-\u9fff]{1,4}(?:地|着)?)?(?:说道|问道|喊道|答道|说|问|喊|答|道)', text))
 
 
 def _is_lead_meta(line: str) -> bool:
@@ -1001,6 +1022,31 @@ def _commentary_score(text: str) -> int:
     return sum(1 for phrase in _COMMENTARY_ABOUT_INPUT if phrase in raw)
 
 
+_USER_CHAT = ('你愿意听我讲', '我愿意和你聊聊', '有特别的兴趣', '我看到你对')
+
+
+def _user_chat_score(text: str) -> int:
+    raw = text or ''
+    return sum(1 for phrase in _USER_CHAT if phrase in raw)
+
+
+def _is_subtitle_dump(text: str) -> bool:
+    """A pasted subtitle list, not a narration. This is unusable."""
+    raw = text or ''
+    pipe = len(re.findall(r'\d+\s*\|\s*\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?\s*\|', raw))
+    if pipe >= 3:
+        return True
+    clocks = len(re.findall(r'\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}', raw))
+    if clocks >= 3:
+        return True
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) >= 6:
+        short = sum(1 for line in lines if spoken_len(line) <= 12 and '|' in line)
+        if short >= 4:
+            return True
+    return False
+
+
 def _strip_model_chat(text: str) -> str:
     """Drop the model's own comments from the top and bottom, and wrapping fences."""
     body = (text or '').strip()
@@ -1029,18 +1075,45 @@ def _near_duplicate(left: str, right: str) -> bool:
     return match.size / min(len(left), len(right)) >= 0.7
 
 
+def _adds_content(newer: str, older: str) -> bool:
+    """The later sentence says more than the earlier one, not just the same clause."""
+    if spoken_len(newer) <= spoken_len(older):
+        return False
+    if older in newer or newer in older:
+        return spoken_len(newer) >= spoken_len(older) + 4
+    from difflib import SequenceMatcher
+    match = SequenceMatcher(None, older, newer).find_longest_match(0, len(older), 0, len(newer))
+    if match.size < 8:
+        return False
+    tail = newer[match.b + match.size:]
+    head = newer[:match.b]
+    return spoken_len(tail) >= 4 or spoken_len(head) >= 4
+
+
 def _drop_repeated_sentences(text: str) -> tuple[str, int]:
     kept: list[str] = []
     keys: list[str] = []
     removed = 0
     for piece in _sentences(text):
         key = _norm_sentence(piece)
-        if len(key) >= 8 and any(_near_duplicate(key, previous) for previous in keys):
-            removed += 1
-            continue
-        if len(key) >= 8:
+        if len(key) < 8:
+            kept.append(piece)
             keys.append(key)
-        kept.append(piece)
+            continue
+        duplicate_at = next(
+            (index for index, previous in enumerate(keys) if len(previous) >= 8 and _near_duplicate(key, previous)),
+            None,
+        )
+        if duplicate_at is None:
+            kept.append(piece)
+            keys.append(key)
+            continue
+        if _adds_content(key, keys[duplicate_at]):
+            kept[duplicate_at] = piece
+            keys[duplicate_at] = key
+            removed += 1
+        else:
+            removed += 1
     if not removed:
         return text, 0
     return ''.join(kept), removed
@@ -1105,6 +1178,8 @@ def _prepare_draft(
 ) -> tuple[str, list[str], int, int]:
     """Strip chat wrapping, markdown, real speaker labels and stage directions."""
     notes: list[str] = []
+    if _is_subtitle_dump(text or ''):
+        return '', [], 0, 0
     clipped = _strip_model_chat(text or '')
     ceiling = max(high * 4, 800)
     if len(clipped) > ceiling:
@@ -1141,7 +1216,7 @@ def _draft_usable(text: str, source: str, low: int) -> bool:
         return False
     if spoken_len(text) < max(12, int(low * 0.3)):
         return False
-    if subtitle_overlap(text, source) > 0.90:
+    if subtitle_overlap(text, source) > 0.90 or _is_subtitle_dump(text):
         return False
     return True
 
@@ -1230,7 +1305,7 @@ def build_narration_plan(
         # A draft about the input itself, or one that repeated a clause, loses to prose.
         return (
             len(severe),
-            _commentary_score(text),
+            _commentary_score(text) + _user_chat_score(text),
             repeats,
             1 if script_labels >= 2 else 0,
             outline,
@@ -1277,6 +1352,10 @@ def build_narration_plan(
             reasons.append('还是剧本对白')
         if _commentary_score(script) and '还是在评论稿子' not in reasons:
             reasons.append('还是在评论稿子')
+        if _user_chat_score(script) and '还是在跟用户聊天' not in reasons:
+            reasons.append('还是在跟用户聊天')
+        if _is_subtitle_dump(script) or subtitle_overlap(script, source_text) > 0.90:
+            raise ValueError('unusable narration')
         if _roleplay_score(script) >= 2 and '还是第一人称在演角色' not in reasons:
             reasons.append('还是第一人称在演角色')
         if reasons:

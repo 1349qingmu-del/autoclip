@@ -1088,6 +1088,71 @@ def test_chat_wrapping_openers_and_numbers_stay_in_the_narration():
     assert '还是在评论稿子' in only.message
 
 
+def test_subtitle_dumps_chat_and_longer_duplicates():
+    from backend.services.studio.narration import _prepare_draft, spoken_len
+    dump = '\n'.join(
+        f'{800 + index} | {2614.6 + index:.1f}-{2615.2 + index:.1f} | 老爷把小姐带来了'
+        for index in range(6)
+    )
+    assert _prepare_draft('上打个\n' + dump, 800)[0] == ''
+    entries = [
+        {'start': 0, 'end': 4, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 30, 'text': '密码是她自己设计的'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=30, start_row=1, end_row=1, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=30)
+    failed = build_narration_plan(story, entries, llm=lambda _prompt: dump, target_duration=90, language='zh')
+    assert failed.plan_source == 'fallback'
+    assert failed.script == ''
+    assert '不是成品解说' in failed.message
+
+    kept_lines = [
+        '医生告诉她：你没事了。',
+        '老师问她：你为什么迟到？',
+        '屏幕上写着：欢迎回家。',
+        '字幕上写着：未完待续。',
+        '她留下一句话：等我回来。',
+        '时间：晚上八点。',
+        '地点：季家老宅。',
+    ]
+    kept_text = _prepare_draft('\n'.join(kept_lines), 800)[0]
+    for line in kept_lines:
+        assert line in kept_text
+    assert _prepare_draft('她不愿意离开这个家。\n她不愿意离开这个家，因为这里有她的妈妈。', 800)[0].count('因为这里有她的妈妈') == 1
+    longer_repeat = _prepare_draft(
+        '小院这孩子，将来定是有大出息的。\n好了，大家也都看到了，小院这孩子，将来定是有大出息的。',
+        800,
+    )[0]
+    assert '大家也都看到了' in longer_repeat
+    assert longer_repeat.count('将来定是有大出息的') == 1
+    manners = _prepare_draft('她开口了。\n温柔地说道\n冷冷地说\n大声喊道\n笑着说', 800)[0]
+    assert manners == '她开口了。'
+    assert '她沉默了' in _prepare_draft('她沉默了\n她低头不语', 800)[0]
+    assert '她低头不语' in _prepare_draft('她沉默了\n她低头不语', 800)[0]
+
+    chat = (
+        '我就是季家太奶奶。我看到你对季稅央威大和抖抖小姐的互动很感兴趣。'
+        '你愿意听我讲讲这个故事吗？或者你对季家的某些事情有特别的兴趣？我愿意和你聊聊。'
+    )
+    prose = '她被人砸晕后醒了过来，后来发现密码是她自己设计的。她把这件事讲完了。'
+
+    def prefer_story(prompt: str) -> str:
+        if '直接输出正文' in prompt:
+            return chat
+        return prose
+
+    picked = build_narration_plan(story, entries, llm=prefer_story, target_duration=20, language='zh')
+    assert '砸晕' in picked.script
+    assert '你愿意听我讲' not in picked.script
+    only = build_narration_plan(story, entries, llm=lambda _prompt: chat, target_duration=20, language='zh')
+    assert '你愿意听我讲' in only.script
+    assert '还是在跟用户聊天' in only.message
+    assert spoken_len(only.script) > 20
+
+
 def test_request_rejects_unknown_fields():
     with pytest.raises(Exception):
         NarrationRequest(style='compact_recap', target_duration=60, order='chronological', voice='zh-CN-YunxiNeural', speed=1, extra=True)

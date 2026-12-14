@@ -98,6 +98,16 @@ def _strike(image: Image.Image, y0: int, y1: int) -> None:
             pixels[x, y] = 248 if (x // 3) % 2 == 0 else 8
 
 
+def test_one_long_segment_still_samples_many_frames():
+    from types import SimpleNamespace
+    from backend.services.studio.subtitle_blur import sample_times
+    times = sample_times([SimpleNamespace(play_start=0, play_end=142.3)])
+    assert len(times) >= 8
+    assert times[0] < 20
+    assert times[-1] > 120
+    assert times == sorted(times)
+
+
 def test_two_subtitle_lines_merge_into_one_padded_band():
     frames = []
     for seed in range(4):
