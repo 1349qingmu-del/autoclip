@@ -114,26 +114,56 @@ def detect_subtitle_band(frames: list[Image.Image]) -> SubtitleBand | None:
         return None
     cutoff = max(0.12, background + (peak - background) * 0.45)
     active = [value >= cutoff for value in median]
-    best: tuple[float, int, int, float] | None = None
+    runs: list[tuple[int, int, float]] = []
     start: int | None = None
+    min_run = max(2, int(height * 0.018))
     for y, on in enumerate([*active, False]):
         if on and start is None:
             start = y
         elif not on and start is not None:
             end = y
             length = end - start
-            if max(2, int(height * 0.025)) <= length <= int(height * 0.28):
+            if min_run <= length <= int(height * 0.22):
                 strength = sum(median[start:end]) / length
-                rank = strength * min(length, int(height * 0.12))
-                if best is None or rank > best[0]:
-                    best = (rank, start, end, strength)
+                if strength >= 0.16:
+                    runs.append((start, end, strength))
             start = None
-    if best is None or best[3] < 0.16:
+    if not runs:
         return None
-    _, band_start, band_end, _strength = best
-    pad = max(1, int(round(height * 0.012)))
+    # Two subtitle lines are two runs with a small gap. Merge every run that
+    # matches the strongest one's stroke strength and sits within about one
+    # line of the cluster, then pad by half a line so the glyph edges go too.
+    strongest = max(runs, key=lambda run: run[2])
+    cluster = [strongest]
+    line_height = max(min_run, strongest[1] - strongest[0])
+    changed = True
+    while changed:
+        changed = False
+        for run in runs:
+            if run in cluster or run[2] < strongest[2] * 0.45:
+                continue
+            for member in cluster:
+                if run[1] <= member[0]:
+                    gap = member[0] - run[1]
+                elif member[1] <= run[0]:
+                    gap = run[0] - member[1]
+                else:
+                    gap = 0
+                if gap <= max(line_height * 1.25, int(height * 0.02)):
+                    cluster.append(run)
+                    line_height = max(line_height, run[1] - run[0])
+                    changed = True
+                    break
+    band_start = min(run[0] for run in cluster)
+    band_end = max(run[1] for run in cluster)
+    pad = max(2, int(round(line_height * 0.5)))
     band_start = max(0, band_start - pad)
     band_end = min(height, band_end + pad)
+    cap = int(height * 0.28)
+    if band_end - band_start > cap:
+        mid = (band_start + band_end) // 2
+        band_start = max(0, mid - cap // 2)
+        band_end = min(height, band_start + cap)
     top, band_height = clamp_band(band_start / height, (band_end - band_start) / height)
     return SubtitleBand(top, band_height, 'detected', detected_message(top, band_height))
 

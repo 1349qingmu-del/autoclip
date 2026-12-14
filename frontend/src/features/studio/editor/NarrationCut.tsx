@@ -304,11 +304,11 @@ export default function NarrationCut({
                   </span>
                 </label>
                 <label className="studio-narration-slider">
-                  {t('studio.narration.blur_height')}
+                  {t('studio.narration.blur_height')} {Math.round(blurHeight * 100)}%
                   <input
                     type="range"
-                    min={0.08}
-                    max={0.36}
+                    min={0.06}
+                    max={0.4}
                     step={0.01}
                     value={blurHeight}
                     aria-label={t('studio.narration.blur_height')}

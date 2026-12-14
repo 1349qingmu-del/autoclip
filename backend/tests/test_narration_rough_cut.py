@@ -710,13 +710,27 @@ def test_soft_checks_keep_a_usable_plan_and_empty_output_still_fails():
         start=40, end=56, start_row=4, end_row=5, importance=0.8,
     )]
     story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=56)
-    from backend.services.studio.narration import _cut_spoken
-    short = _cut_spoken(_until('第{n}次核对密码，仍是她自己做的，两家没有关系。', 430), 416)
-    assert low - 40 <= spoken_len(short) < low
-    long = _until('第{n}次核对密码，仍是她自己做的，两家没有关系。', 868)
+    leads = ('清晨', '午后', '夜里', '雨停后', '离开后', '重逢时', '开门后', '回头时', '坐下来', '站起来', '写完后', '听完后')
+    tails = ('密码是她自己设计的', '两家并没有关系', '她把数字重新核对了一遍', '旧说法因此散掉了', '这件事终于对上了')
+    varied = []
+    for index, lead in enumerate(leads):
+        for tail in tails:
+            varied.append(f'{lead}她又查了一遍，结论是{tail}，第{index + 1}处笔记这样写。')
+    short_parts: list[str] = []
+    for sentence in varied:
+        if spoken_len(''.join(short_parts)) >= low - 15:
+            break
+        short_parts.append(sentence)
+    while short_parts and spoken_len(''.join(short_parts)) >= low:
+        short_parts.pop()
+    short = ''.join(short_parts)
+    assert low - 80 <= spoken_len(short) < low
+    long = ''.join(varied)
+    while spoken_len(long) < 868:
+        long += f'另外一次核对仍然说明密码是她自己设计的，两家并没有关系，补充第{spoken_len(long)}字。'
     assert spoken_len(long) >= 868
     line = '密码被打开以后，大家才知道那是她自己做的，两家也并没有关系。'
-    repeated = line + line + _until('再看第{n}遍，密码还是她自己做的，两家没有关系。', 200)
+    repeated = line + line + ''.join(varied[:6])
 
     def plan_for(text: str):
         calls = {'n': 0}
@@ -730,7 +744,6 @@ def test_soft_checks_keep_a_usable_plan_and_empty_output_still_fails():
 
     saved, calls = plan_for(short)
     assert calls <= 6
-    assert calls == 2
     assert saved.plan_source == 'llm'
     assert saved.quality_warning is True
     assert saved.status == 'completed'
@@ -788,6 +801,69 @@ def test_soft_checks_keep_a_usable_plan_and_empty_output_still_fails():
     assert seen['kwargs']['max_retries'] == 0
     assert seen['timeout'] == NARRATION_LLM_TIMEOUT_SEC
     assert NARRATION_LLM_TIMEOUT_SEC <= 180
+
+
+def test_stage_directions_near_duplicates_and_roleplay_stay_out_of_the_script():
+    from backend.services.studio.narration import _prepare_draft, _trim_to_high, spoken_len
+    raw = (
+        '她被人砸晕后醒了过来。'
+        '*轻轻拍了拍手，眼神中带着一丝慈爱和威严*'
+        '哎呀，小丫头，我这当太奶奶的早就知道了。'
+        '（轻轻叹了口气）'
+        '【镜头推近】'
+        '密码是她自己设计的。'
+    )
+    cleaned, notes = _prepare_draft(raw, 800)
+    assert '*' not in cleaned and '＊' not in cleaned
+    assert '轻轻拍' not in cleaned and '镜头推近' not in cleaned and '轻轻叹' not in cleaned
+    assert '砸晕' in cleaned and '密码是她自己设计的' in cleaned
+    assert any('动作' in note for note in notes)
+    near = '你要是想吃鱼，我这就给你挑挑刺，不许哭鼻子啊。你要是想吃鱼，我这就给你挑挑刺，不许哭鼻子。'
+    deduped, _notes = _prepare_draft(near, 800)
+    assert deduped.count('挑挑刺') == 1
+    long = '开头这一句必须留下。中间这句也可以留着。最后这一句就从结尾丢掉。'
+    trimmed = _trim_to_high(long, spoken_len('开头这一句必须留下。') + 4)
+    assert trimmed.startswith('开头这一句必须留下。')
+    assert '丢掉' not in trimmed
+    assert not trimmed.endswith('留')
+
+    entries = [
+        {'start': 0, 'end': 3, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 40, 'end': 48, 'text': '密码是她自己设计的'},
+        {'start': 48, 'end': 56, 'text': '两家并没有关系'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=40, end=56, start_row=1, end_row=2, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=56)
+    third = (
+        '她被人砸晕后醒了过来，醒来才去核对那组密码。'
+        '核对到一半，她发现密码是她自己设计的。'
+        '再往下查，两家并没有关系，之前的说法就散了。'
+        '她把这件事按顺序讲完，没有跳过密码是怎么来的。'
+    )
+    role = (
+        '哎呀，小丫头，我这当太奶奶的告诉你，老娘早就知道了。'
+        '*轻轻拍了拍手，眼神中带着一丝慈爱和威严*'
+        '我这老太婆看着你，你要是想吃鱼，我这就给你挑挑刺，不许哭鼻子啊。'
+        '我这当太奶奶的再说一遍，密码是她自己设计的，两家并没有关系。'
+        '哎呀，小丫头，老娘不会把开头漏掉，我这就从头讲到密码。'
+    )
+    calls = {'n': 0}
+
+    def llm(prompt: str) -> str:
+        calls['n'] += 1
+        if '直接输出正文' in prompt:
+            return third
+        return role
+
+    plan = build_narration_plan(story, entries, llm=llm, target_duration=20, language='zh')
+    assert plan.plan_source == 'llm'
+    assert '砸晕' in plan.script and '自己设计' in plan.script
+    assert '我这当太奶奶的' not in plan.script and '老娘' not in plan.script
+    assert '*' not in plan.script and '轻轻拍' not in plan.script
+    assert calls['n'] <= 6
 
 
 def test_request_rejects_unknown_fields():

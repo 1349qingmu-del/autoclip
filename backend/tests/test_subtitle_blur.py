@@ -1,7 +1,6 @@
 """Burned-in subtitle detection and the blur applied to a narrated cut."""
 import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 from PIL import Image, ImageDraw
@@ -52,8 +51,9 @@ def test_detection_keeps_a_stable_subtitle_band_and_ignores_moving_detail():
     found = detect_subtitle_band(frames)
     assert found is not None
     assert found.source == 'detected'
-    assert found.top == pytest.approx(214 / 280, abs=0.04)
-    assert found.top + found.height < 0.95
+    assert found.top * 280 <= 214
+    assert (found.top + found.height) * 280 >= 236
+    assert found.height < 0.35
     assert '原字幕' in found.message
     assert '没有找准' not in found.message
 
@@ -76,6 +76,74 @@ def test_detection_falls_back_when_nothing_stable_is_a_subtitle():
     assert FALLBACK_MESSAGE in fallback.message
     assert '画面底部' in fallback.message
     assert BLUR_SIGMA >= 20
+
+
+def _two_line_frame() -> Image.Image:
+    image = Image.new('L', (180, 320), 22)
+    pixels = image.load()
+    for y in range(320):
+        for x in range(180):
+            pixels[x, y] = 16 + ((x + y) % 7)
+    for y0, y1 in ((210, 224), (234, 248)):
+        for y in range(y0, y1):
+            for x in range(24, 156):
+                pixels[x, y] = 248 if (x // 3) % 2 == 0 else 8
+    return image
+
+
+def test_two_subtitle_lines_merge_into_one_padded_band():
+    frames = []
+    for seed in range(4):
+        image = _two_line_frame()
+        pixels = image.load()
+        blob = 20 + seed * 28
+        for y in range(blob, blob + 18):
+            for x in range(8, 50):
+                pixels[x, y] = 230 if (x + y) % 2 == 0 else 10
+        frames.append(image)
+    found = detect_subtitle_band(frames)
+    assert found is not None
+    top = found.top * 320
+    bottom = (found.top + found.height) * 320
+    assert top <= 210
+    assert bottom >= 248
+    assert found.height <= 0.28
+    # Half a line of padding, not a single tight row.
+    assert bottom - top >= (248 - 210) + 8
+
+
+def test_rendered_frame_blurs_both_subtitle_lines(tmp_path):
+    if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+        pytest.skip('ffmpeg unavailable')
+    frame = _two_line_frame().convert('RGB')
+    draw = ImageDraw.Draw(frame)
+    for x in range(0, 48, 4):
+        draw.line([(x, 8), (x, 36)], fill=(255, 255, 255))
+    still = tmp_path / 'two.png'
+    frame.save(still)
+    video = tmp_path / 'two.mp4'
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-loop', '1', '-i', str(still),
+        '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+        '-t', '1.0', '-shortest', '-pix_fmt', 'yuv420p', '-y', str(video),
+    ], check=True)
+    output = tmp_path / 'two-blur.mp4'
+    rendered = render_narrated_video(
+        video, [TimedPiece(0, 0.8, 1, 0, 0.8, 0, 0.0)], [None], output, has_source_audio=True,
+    )
+    assert rendered['blur_source'] == 'detected'
+    assert rendered['blur_height'] >= 0.10
+    shot = tmp_path / 'two-out.png'
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-ss', '0.2', '-i', str(output), '-frames:v', '1', '-y', str(shot),
+    ], check=True)
+    result = Image.open(shot)
+    original_top = _edges(frame, (0, 8, 48, 36))
+    assert _edges(result, (0, 8, 48, 36)) > original_top * 0.45
+    for box in ((24, 210, 156, 224), (24, 234, 156, 248)):
+        before = _edges(frame, box)
+        after = _edges(result, box)
+        assert after < before * 0.35, (box, before, after)
 
 
 def test_blur_hides_the_band_and_leaves_the_rest_sharp(tmp_path):

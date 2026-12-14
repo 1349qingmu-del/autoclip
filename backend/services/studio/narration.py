@@ -721,17 +721,79 @@ def _ask_llm(caller, prompt: str, *, high: int) -> str:
         return ''
 
 
+_DIRECTION_HINTS = (
+    '轻轻', '慢慢', '眼神', '微笑', '叹气', '拍了拍', '拍拍手', '点头', '摇头', '沉默',
+    '转身', '顿了', '语气', '慈爱', '威严', '动作', '表情', '镜头', '画外', '旁白',
+    '低声', '停顿', '皱眉', '冷笑', '哽咽', '深吸', '摆手', '低头', '抬头', '闭眼',
+    '凑近', '扶着', '拉着',
+)
+_ROLE_MARKERS = ('我这当', '我这老', '老太婆', '老娘', '老身', '本宫', '哀家', '小丫头')
+
+
+def _is_direction(inner: str) -> bool:
+    text = (inner or '').strip().strip('*＊')
+    if not text:
+        return True
+    if any(hint in text for hint in _DIRECTION_HINTS):
+        return True
+    return bool(re.match(r'^(轻轻|慢慢|突然|默默|微笑|叹气|点头|摇头|转身|低头|抬头)', text))
+
+
+def _strip_stage_directions(text: str) -> str:
+    """Drop role-play stage directions so they are never shown or spoken."""
+    def paren(match: re.Match) -> str:
+        return '' if _is_direction(match.group(1)) else match.group(0)
+
+    cleaned = re.sub(r'\*{1,2}[^*\n]{1,120}\*{1,2}', '', text or '')
+    cleaned = re.sub(r'＊{1,2}[^＊\n]{1,120}＊{1,2}', '', cleaned)
+    cleaned = re.sub(r'【[^】\n]{0,80}】', '', cleaned)
+    cleaned = re.sub(r'（([^）\n]{0,80})）', paren, cleaned)
+    cleaned = re.sub(r'\(([^)\n]{0,80})\)', paren, cleaned)
+    lines = []
+    for line in cleaned.splitlines():
+        stripped = line.strip()
+        if not re.search(r'[\u4e00-\u9fffA-Za-z0-9]', stripped):
+            continue
+        lines.append(stripped)
+    return '\n'.join(lines)
+
+
+def _near_duplicate(left: str, right: str) -> bool:
+    if not left or not right or len(left) < 8 or len(right) < 8:
+        return False
+    if left == right:
+        return True
+    if abs(len(left) - len(right)) / max(len(left), len(right)) > 0.35:
+        return False
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, left, right).ratio() >= 0.85
+
+
 def _drop_repeated_sentences(text: str) -> str:
-    seen: set[str] = set()
     kept: list[str] = []
+    keys: list[str] = []
     for piece in _sentences(text):
         key = _norm_sentence(piece)
-        if len(key) >= 8 and key in seen:
+        if len(key) >= 8 and any(_near_duplicate(key, previous) for previous in keys):
             continue
         if len(key) >= 8:
-            seen.add(key)
+            keys.append(key)
         kept.append(piece)
     return ''.join(kept)
+
+
+def _roleplay_score(text: str) -> int:
+    """How strongly a draft is the character talking, instead of a narrator."""
+    score = 0
+    for marker in _ROLE_MARKERS:
+        score += text.count(marker) * 2
+    score += text.count('哎呀')
+    selves = len(re.findall(r'我(?:这|就|给|当|是|要|说|看|来)', text or ''))
+    if selves >= 4:
+        score += selves
+    if text.count('你') >= 6 and selves >= 2:
+        score += 2
+    return score
 
 
 def _cut_spoken(text: str, limit: int) -> str:
@@ -750,15 +812,17 @@ def _cut_spoken(text: str, limit: int) -> str:
 
 
 def _trim_to_high(text: str, high: int) -> str:
+    """Drop later sentences until the draft fits. The first sentence stays whole."""
     if spoken_len(text) <= high:
         return text
-    kept: list[str] = []
-    total = 0
-    for piece in _sentences(text):
+    sentences = _sentences(text)
+    if not sentences:
+        return text
+    kept = [sentences[0]]
+    total = spoken_len(sentences[0])
+    for piece in sentences[1:]:
         count = spoken_len(piece)
         if total + count > high:
-            if not kept:
-                kept.append(_cut_spoken(piece, high))
             break
         kept.append(piece)
         total += count
@@ -766,15 +830,20 @@ def _trim_to_high(text: str, high: int) -> str:
 
 
 def _prepare_draft(text: str, high: int) -> tuple[str, list[str]]:
-    """Drop exact repeated sentences and cut a too-long draft on sentence boundaries."""
+    """Strip stage directions and near-duplicates, then shorten from the end."""
     notes: list[str] = []
     clipped = text or ''
     ceiling = max(high * 4, 800)
     if len(clipped) > ceiling:
         clipped = clipped[:ceiling]
-    if _has_repeated_sentence(clipped):
-        clipped = _drop_repeated_sentences(clipped)
-        notes.append('同一句反复出现，已去掉重复')
+    stripped = _strip_stage_directions(clipped)
+    if stripped != clipped.strip():
+        notes.append('已去掉动作提示')
+        clipped = stripped
+    deduped = _drop_repeated_sentences(clipped)
+    if deduped != clipped:
+        notes.append('有重复的句子，已去掉')
+        clipped = deduped
     before = spoken_len(clipped)
     trimmed = _trim_to_high(clipped, high)
     if spoken_len(trimmed) < before:
@@ -803,6 +872,10 @@ def _should_expand(text: str, problems: list[str], low: int) -> bool:
 
 def _should_retry(text: str, problems: list[str], source: str, low: int) -> bool:
     if not _draft_usable(text, source, low):
+        return True
+    # Short length and a missing opening still ask for another draft. The first
+    # draft stays in the pool, so a worse rewrite does not replace it.
+    if any(item == '漏了开头' or item.startswith('只有') for item in problems):
         return True
     if _should_expand(text, problems, low):
         return True
@@ -863,7 +936,8 @@ def build_narration_plan(
             distance = 0
         severe = [problem for problem in problems if not _soft_problem(problem)]
         stitched = subtitle_overlap(text, source_text) >= 0.62
-        return (len(severe), stitched, distance, len(problems) + len(notes))
+        # Role-play loses to a third-person draft even when its length is closer.
+        return (len(severe), _roleplay_score(text), int(stitched), distance, len(problems) + len(notes))
 
     script = ''
     quality_warning = False
@@ -890,8 +964,13 @@ def build_narration_plan(
         usable = [item for item in attempts if _draft_usable(item[0], source_text, low)]
         if not usable:
             raise ValueError('unusable narration')
-        script, problems, notes = min(usable, key=rank)
+        _index, (script, problems, notes) = min(
+            enumerate(usable),
+            key=lambda pair: (*rank(pair[1]), pair[0]),
+        )
         reasons = problems + [note for note in notes if note not in problems]
+        if _roleplay_score(script) >= 2 and '还是第一人称在演角色' not in reasons:
+            reasons.append('还是第一人称在演角色')
         if reasons:
             quality_warning = True
             notice = _SOFT_WARNING.format(reasons='；'.join(reasons)[:160])
