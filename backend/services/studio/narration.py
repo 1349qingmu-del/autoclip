@@ -268,6 +268,19 @@ def _expand_prompt(previous: str, block: str, low: int, high: int, *, simplified
     )
 
 
+def _plain_lines_prompt(block: str, low: int, high: int, *, simplified: bool) -> str:
+    """One retry when every draft is wrapped in titles, timestamps or notes."""
+    script = '全文使用简体中文。\n' if simplified else ''
+    return (
+        '请只写解说口播，一行一句，不要任何格式。\n'
+        '不要标题，不要小标题，不要【】，不要时间码，不要说话人名字加冒号，不要润色说明。\n'
+        '用第三人称讲述字幕里的事。不要照抄字幕，不要编造字幕里没有的情节。\n'
+        f'{script}'
+        f'大约 {low} 到 {high} 个字。只输出正文。\n\n'
+        f'字幕：\n{block}'
+    )
+
+
 def _rewrite_prompt(previous: str, problems: list[str], block: str, low: int, high: int, *, simplified: bool) -> str:
     script = '全文简体中文。\n' if simplified else ''
     found = '\n'.join(f'- {item}' for item in problems) or '- 不像解说'
@@ -835,9 +848,14 @@ def _strip_markdown(text: str) -> str:
 
 
 def _strip_speech_manner_colon(line: str) -> str:
-    """温柔地说道：小院，你别怕。 keeps the words after the colon."""
+    """温柔地说道：小院，你别怕。 keeps the words after the colon.
+
+    他笑着说：好。 and 她轻声说：我没事。 are narration, not a manner cue.
+    """
+    if re.match(r'^(?:我|你|他|她)', (line or '').strip()):
+        return line
     return re.sub(
-        r'^(?:[\u4e00-\u9fff]{1,3}地|[\u4e00-\u9fff]{1,2}着|大声|轻声|高声|低声|小声)'
+        r'^(?:[\u4e00-\u9fff]{1,3}地|笑着|大声|轻声|高声|低声|小声)'
         r'(?:说道|问道|喊道|答道|说|问|喊|答|道)\s*[:：﹕∶]\s*',
         '',
         line,
@@ -893,6 +911,34 @@ def _bare_speaker_name(name: str) -> bool:
     return not any(verb in name for verb in _LABEL_VERBS)
 
 
+def _long_speaker_prefix(line: str) -> tuple[str, str] | None:
+    """A colon label longer than six characters, with no sentence punctuation and no verb."""
+    text = re.sub(r'^[「『“"]', '', (line or '').strip())
+    match = re.match(
+        r'^(?:【([^】]{7,40})】|([^:：﹕∶【】]{7,40}))\s*[:：﹕∶]\s*[」』”"]?\s*(.*)$',
+        text,
+    )
+    if not match:
+        return None
+    label = (match.group(1) or match.group(2) or '').strip().strip('「」『』“”"')
+    if len(label) < 7 or re.search(r'[。！？!?，,、；;]', label):
+        return None
+    if any(verb in label for verb in _LABEL_VERBS) or _blocked_opener(label):
+        return None
+    return label, (match.group(3) or '').strip()
+
+
+def _repeated_long_labels(text: str) -> set[str]:
+    """The same long speaker label on two or more lines. A one-off stays."""
+    counts: dict[str, int] = {}
+    for line in (text or '').splitlines():
+        parsed = _long_speaker_prefix(line)
+        if not parsed:
+            continue
+        counts[parsed[0]] = counts.get(parsed[0], 0) + 1
+    return {label for label, count in counts.items() if count >= 2}
+
+
 def _repeated_bare_labels(text: str) -> set[str]:
     """A name used as a colon label on two or more lines is a character, not narration."""
     counts: dict[str, int] = {}
@@ -915,6 +961,7 @@ def _strip_speaker_labels(text: str, names: set[str] | None = None, source: str 
     """
     known = names or set()
     repeated = _repeated_bare_labels(text)
+    long_labels = _repeated_long_labels(text)
     kept: list[str] = []
     removed = 0
     for raw_line in (text or '').splitlines():
@@ -922,6 +969,12 @@ def _strip_speaker_labels(text: str, names: set[str] | None = None, source: str 
         stripped = _strip_speech_manner_colon(original)
         if stripped != original:
             removed += 1
+        long_prefix = _long_speaker_prefix(stripped)
+        if long_prefix and long_prefix[0] in long_labels:
+            removed += 1
+            if long_prefix[1]:
+                kept.append(long_prefix[1])
+            continue
         parts = _label_parts(stripped)
         if not parts:
             if stripped:
@@ -1223,17 +1276,71 @@ def _compact(text: str) -> str:
     return re.sub(r'\s+', '', text or '')
 
 
+_TIME_LINE = re.compile(
+    r'^(?:(?:\d{1,2}[:：])?\d{1,2}[:：]\d{2}(?:[.,]\d+)?)'
+    r'(?:\s*(?:-->|[-–—~～至])\s*(?:\d{1,2}[:：])?\d{1,2}[:：]\d{2}(?:[.,]\d+)?)?$'
+)
+_SECTION_HEADING = re.compile(r'^【[^】\n]{1,40}】[。！？!?]?$')
+_DRAFT_LABEL_LINE = re.compile(
+    r'^[「『“"\s]*(?:上一稿|下一稿|这一稿|初稿|原稿|修改稿|润色稿)\s*[」』”"]?\s*[:：﹕∶]?\s*[」』”"]?\s*$'
+)
+_NOTE_HEAD = re.compile(r'^(?:补充与润色说明|润色说明|修改说明)(?:\s*[:：﹕∶].*)?$')
+_REVISION_TITLE = re.compile(r'[（(](?:润色版|修改版)[）)]\s*$')
+
+
+def _content_lines(text: str) -> list[str]:
+    return [line.strip() for line in (text or '').splitlines() if line.strip()]
+
+
+def _has_structural_junk(text: str) -> bool:
+    """Titles, timestamps, section headings, draft labels, notes, or a repeated long speaker."""
+    lines = _content_lines(text)
+    if not lines:
+        return False
+    first = lines[0]
+    if not re.search(r'[。！？!?]', first) and _REVISION_TITLE.search(first):
+        return True
+    for line in lines:
+        if _TIME_LINE.match(line) or _SECTION_HEADING.match(line) or _DRAFT_LABEL_LINE.match(line):
+            return True
+        if _NOTE_HEAD.match(line):
+            return True
+    return bool(_repeated_long_labels(text))
+
+
+def _strip_format_lines(text: str) -> str:
+    """Drop whole lines that are not narration. Leave every other line untouched."""
+    kept: list[str] = []
+    title_checked = False
+    for line in (text or '').splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        if not title_checked:
+            title_checked = True
+            if not re.search(r'[。！？!?]', raw) and _REVISION_TITLE.search(raw):
+                continue
+        if _TIME_LINE.match(raw) or _SECTION_HEADING.match(raw) or _DRAFT_LABEL_LINE.match(raw):
+            continue
+        if _NOTE_HEAD.match(raw):
+            break
+        kept.append(raw)
+    return '\n'.join(kept)
+
+
 def _prepare_draft(
     text: str,
     high: int,
     names: set[str] | None = None,
     source: str = '',
-) -> tuple[str, list[str], int, int]:
+) -> tuple[str, list[str], int, int, bool]:
     """Strip chat wrapping, markdown, real speaker labels and stage directions."""
     notes: list[str] = []
     if _is_subtitle_dump(text or ''):
-        return '', [], 0, 0
+        return '', [], 0, 0, False
     clipped = _strip_model_chat(text or '')
+    junk = _has_structural_junk(clipped)
+    clipped = _strip_format_lines(clipped)
     ceiling = max(high * 4, 800)
     if len(clipped) > ceiling:
         clipped = clipped[:ceiling]
@@ -1257,7 +1364,7 @@ def _prepare_draft(
     trimmed = _trim_to_high(clipped, high)
     if spoken_len(trimmed) < before:
         notes.append(f'有 {before} 个字，超过 {high}，已按句子截短')
-    return trimmed, notes, outlined, script_labels
+    return trimmed, notes, outlined, script_labels, junk
 
 
 def _soft_problem(item: str) -> bool:
@@ -1338,12 +1445,12 @@ def build_narration_plan(
         if person.name and person.name.strip()
     }
 
-    def take(raw: str) -> tuple[str, list[str], list[str], int, int]:
-        text, notes, outline, script_labels = _prepare_draft(clean(raw), high, character_names, source_text)
-        return text, problems_of(text), notes, outline, script_labels
+    def take(raw: str) -> tuple[str, list[str], list[str], int, int, bool]:
+        text, notes, outline, script_labels, junk = _prepare_draft(clean(raw), high, character_names, source_text)
+        return text, problems_of(text), notes, outline, script_labels, junk
 
-    def rank(item: tuple[str, list[str], list[str], int, int]) -> tuple:
-        text, problems, notes, outline, script_labels = item
+    def rank(item: tuple[str, list[str], list[str], int, int, bool]) -> tuple:
+        text, problems, notes, outline, script_labels, junk = item
         length = spoken_len(text)
         if length < low:
             distance = low - length
@@ -1355,8 +1462,9 @@ def build_narration_plan(
         stitched = subtitle_overlap(text, source_text) >= 0.62
         far_short = length < int(low * 0.5) and (_roleplay_score(text) > 0 or text.count('我') >= 2)
         repeats = 1 if any(note.startswith('有重复') for note in notes) else 0
-        # A draft about the input itself, or one that repeated a clause, loses to prose.
+        # Format junk loses to any draft that is plain narration. Then commentary and repeats.
         return (
+            1 if junk else 0,
             len(severe),
             _commentary_score(text) + _user_chat_score(text),
             repeats,
@@ -1372,7 +1480,7 @@ def build_narration_plan(
     script = ''
     quality_warning = False
     try:
-        attempts: list[tuple[str, list[str], list[str], int, int]] = []
+        attempts: list[tuple[str, list[str], list[str], int, int, bool]] = []
         current = take(_ask_llm(
             caller, _write_prompt(block, style, style_prompt, low, high, simplified=simplified), high=high,
         ))
@@ -1391,10 +1499,17 @@ def build_narration_plan(
                 break
             current = nxt
             attempts.append(current)
+        if attempts and all(item[5] for item in attempts):
+            logger.info('narration plan path=plain-lines')
+            plain = take(_ask_llm(
+                caller, _plain_lines_prompt(block, low, high, simplified=simplified), high=high,
+            ))
+            if plain[0] and not _is_meta(plain[0]):
+                attempts.append(plain)
         usable = [item for item in attempts if _draft_usable(item[0], source_text, low)]
         if not usable:
             raise ValueError('unusable narration')
-        _index, (script, problems, notes, outline, script_labels) = min(
+        _index, (script, problems, notes, outline, script_labels, _junk) = min(
             enumerate(usable),
             key=lambda pair: (*rank(pair[1]), pair[0]),
         )

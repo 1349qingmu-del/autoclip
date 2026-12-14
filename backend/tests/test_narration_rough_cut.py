@@ -813,13 +813,13 @@ def test_stage_directions_near_duplicates_and_roleplay_stay_out_of_the_script():
         '【镜头推近】'
         '密码是她自己设计的。'
     )
-    cleaned, notes, _outline, _labels = _prepare_draft(raw, 800)
+    cleaned, notes, _outline, _labels, _junk = _prepare_draft(raw, 800)
     assert '*' not in cleaned and '＊' not in cleaned
     assert '轻轻拍' not in cleaned and '镜头推近' not in cleaned and '轻轻叹' not in cleaned
     assert '砸晕' in cleaned and '密码是她自己设计的' in cleaned
     assert any('动作' in note for note in notes)
     near = '你要是想吃鱼，我这就给你挑挑刺，不许哭鼻子啊。你要是想吃鱼，我这就给你挑挑刺，不许哭鼻子。'
-    deduped, _notes, _outline, _labels = _prepare_draft(near, 800)
+    deduped, _notes, _outline, _labels, _junk = _prepare_draft(near, 800)
     assert deduped.count('挑挑刺') == 1
     long = '开头这一句必须留下。中间这句也可以留着。最后这一句就从结尾丢掉。'
     trimmed = _trim_to_high(long, spoken_len('开头这一句必须留下。') + 4)
@@ -875,7 +875,7 @@ def test_markdown_outline_loses_to_prose_and_is_not_spoken():
         '- 阿妍作为母亲，因此陷入矛盾，角色更加复杂。\n'
         '（1） 这可能导致两个人的关系更紧张。\n'
     )
-    cleaned, notes, score, _labels = _prepare_draft(outline, 800)
+    cleaned, notes, score, _labels, _junk = _prepare_draft(outline, 800)
     assert score >= 4
     assert '#' not in cleaned and '📌' not in cleaned
     assert '核心矛盾' not in cleaned
@@ -932,7 +932,7 @@ def test_script_labels_dates_and_emphasis_are_cleaned():
         '小院：（有些不好意思）我们还没确定具体时间。\n'
         '【旁白】：她没有再说话。\n'
     )
-    cleaned, _notes, _outline, labels = _prepare_draft(script, 800)
+    cleaned, _notes, _outline, labels, _junk = _prepare_draft(script, 800)
     assert labels >= 2
     assert '轻声' not in cleaned and '拍拍她的头' not in cleaned and '有些不好意思' not in cleaned
     assert not any(line.startswith(('我：', '小院：', '【旁白】')) for line in cleaned.splitlines())
@@ -1180,6 +1180,97 @@ def test_subtitle_dumps_chat_and_longer_duplicates():
     assert '你愿意听我讲' in only.script
     assert '还是在跟用户聊天' in only.message
     assert spoken_len(only.script) > 20
+
+
+def test_format_junk_is_dropped_and_ranks_below_plain_narration():
+    from backend.services.studio.narration import _prepare_draft, spoken_len
+    body = '她被人砸晕后醒了过来，后来发现密码是她自己设计的。她把这件事讲完了。'
+    junk = '\n'.join([
+        '季家太奶奶的讲话（润色版）',
+        '「上一稿：」',
+        '【开场】',
+        '00:00.0-00:02.0',
+        body,
+        '【介绍抖抖】',
+        '【关于蓝秘书的女儿】',
+        '00:02.0-00:04.0',
+        '季稅央威大的母亲：孩子，你要好好吃饭。',
+        '季稅央威大的母亲：这个家不能再这么下去。',
+        '补充与润色说明：',
+        '：将“季稅央威大的母亲”统一为“季家太奶奶”，更符合上下文语境，也显得更亲切。',
+        '情感表达：在每一句话中都融入了长辈对晚辈的关怀与责备，体现出她作为家族长辈的威严与慈爱。',
+    ])
+    cleaned = _prepare_draft(junk, 800)[0]
+    assert '砸晕' in cleaned and '密码是她自己设计的' in cleaned
+    assert '润色版' not in cleaned and '上一稿' not in cleaned
+    assert '【' not in cleaned and '00:00' not in cleaned and '00:02' not in cleaned
+    assert '季稅央威大的母亲' not in cleaned
+    assert '好好吃饭' in cleaned and '不能再这么下去' in cleaned
+    assert '润色说明' not in cleaned and '情感表达' not in cleaned and not cleaned.startswith('：')
+    later = _prepare_draft('她把信收好。\n正文在这里（修改版）', 800)[0]
+    assert '正文在这里（修改版）' in later
+    quoted = '「季稅央威大的母亲：」孩子，你要好好吃饭。\n「季稅央威大的母亲：」这个家不能再这么下去。'
+    quoted_text = _prepare_draft(quoted, 800)[0]
+    assert '季稅央威大的母亲' not in quoted_text
+    assert '好好吃饭' in quoted_text and '不能再这么下去' in quoted_text
+    assert _prepare_draft('季稅央威大的母亲：孩子，你要好好吃饭。', 800)[0] == '季稅央威大的母亲：孩子，你要好好吃饭。'
+    assert _prepare_draft('他笑着说：好。', 800)[0] == '他笑着说：好。'
+    assert _prepare_draft('她轻声说：我没事。', 800)[0] == '她轻声说：我没事。'
+    assert spoken_len(_prepare_draft('00:00.0\n她离开了家。', 800)[0]) >= spoken_len('她离开了家。')
+
+    entries = [
+        {'start': 0, 'end': 4, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 30, 'text': '密码是她自己设计的'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=30, start_row=1, end_row=1, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=30)
+    prose = '她被人砸晕后醒了过来，后来发现密码是她自己设计的。她把这件事讲完了，没有再回头。'
+    prompts: list[str] = []
+
+    def prefer_plain(prompt: str) -> str:
+        prompts.append(prompt)
+        if '不要时间码' in prompt:
+            raise AssertionError('plain retry is only for drafts that are all junk')
+        if '直接输出正文' in prompt:
+            return '上一稿：\n' + body
+        return prose
+
+    # A short junk draft is rewritten. The rewrite has no format junk, so it wins.
+    ranked = build_narration_plan(story, entries, llm=prefer_plain, target_duration=20, language='zh')
+    assert '砸晕' in ranked.script and '没有再回头' in ranked.script
+    assert '上一稿' not in ranked.script
+    assert not any('不要时间码' in prompt for prompt in prompts)
+
+    prompts.clear()
+
+    def all_junk(prompt: str) -> str:
+        prompts.append(prompt)
+        if '不要时间码' in prompt:
+            return prose
+        return junk
+
+    retried = build_narration_plan(story, entries, llm=all_junk, target_duration=20, language='zh')
+    assert '没有再回头' in retried.script
+    assert '00:00' not in retried.script and '润色说明' not in retried.script and '【' not in retried.script
+    assert sum(1 for prompt in prompts if '不要时间码' in prompt) == 1
+
+    prompts.clear()
+
+    def still_junk(prompt: str) -> str:
+        prompts.append(prompt)
+        return junk
+
+    kept = build_narration_plan(story, entries, llm=still_junk, target_duration=20, language='zh')
+    assert kept.plan_source == 'llm'
+    assert '砸晕' in kept.script
+    assert '上一稿' not in kept.script and '00:00' not in kept.script
+    assert '润色版' not in kept.script and '润色说明' not in kept.script and '【' not in kept.script
+    assert '季稅央威大的母亲' not in kept.script
+    assert '好好吃饭' in kept.script
+    assert sum(1 for prompt in prompts if '不要时间码' in prompt) == 1
 
 
 def test_request_rejects_unknown_fields():
