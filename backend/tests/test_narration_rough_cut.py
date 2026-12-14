@@ -1503,6 +1503,106 @@ def test_trailing_commentary_interjections_and_full_simplified_map():
     assert '风格解析' not in joined and '这段文字' not in joined and '情感更细腻' not in joined
 
 
+def test_parentheticals_quotes_and_trailing_notes_only():
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    from backend.services.studio.narration import _align_segments, _prepare_draft, _sentences
+    assert to_simplified_zh('乾隆') == '乾隆'
+    assert to_simplified_zh('乾坤') == '干坤'
+    script = '\n'.join([
+        '（我轻轻叹了口气，眼神中带着几分慈爱和责备）',
+        '“季税央，你这孩子，怎么又不听话了？她把碗放下了。”',
+        '（我转过头，看向你）',
+        '（我继续说道）',
+        '（我有些感慨）',
+    ])
+    cleaned, notes, *_rest = _prepare_draft(script, 800)
+    assert '轻轻叹' not in cleaned and '转过头' not in cleaned and '继续说道' not in cleaned
+    assert '“' not in cleaned and '”' not in cleaned
+    assert '季税央，你这孩子' in cleaned and '她把碗放下了' in cleaned
+    assert any('动作' in note for note in notes)
+    assert len(_sentences(cleaned)) >= 2
+    rows = []
+    for index, (start, end) in enumerate(((0, 4), (4, 8))):
+        rows.append(type('Row', (), {'start': start, 'end': end, 'text': '她把碗放下'})())
+    segments = _align_segments(cleaned, rows)
+    assert len(segments) >= 2
+    assert all('（' not in segment.text and '“' not in segment.text for segment in segments)
+    kept_lines = [
+        '她指着纸上的这段文字说：这不是我写的。',
+        '这段文字是她母亲留下的。',
+        '整体风格很像她母亲。',
+        '这家店的整体风格很复古。',
+        '她看着信。',
+        '：我走了。',
+        '她说：',
+        '：你到底想怎样？',
+        '她走了。',
+        '语言更直接了。',
+        '逻辑更清楚了，她终于明白了。',
+        '如需帮助，就告诉我。',
+        '如需进一步帮助，请联系我。',
+    ]
+    kept_text = _prepare_draft('\n'.join(kept_lines), 800)[0]
+    for line in kept_lines:
+        assert line in kept_text
+    run2 = _prepare_draft('\n'.join([
+        '她把这件事讲完了。',
+        '这样的润色在保持原意的基础上，让语言更加优美流畅，情感表达也更加细腻自然。',
+        '如果你有特定的风格或语气要求，也可以告诉我，我可以进一步调整。',
+    ]), 800)[0]
+    assert run2 == '她把这件事讲完了。'
+    run3 = _prepare_draft('\n'.join([
+        '她把信收好。',
+        '情感表达：',
+        '保留了原文中长辈对小院的关心、对季家规矩的强调，以及对阿妍和小院的温柔态度。',
+        '情节连贯性：',
+        '对部分略显突兀的句子进行了衔接，使整体更符合人物性格与情节发展。',
+        '逻辑清晰：',
+        '将一些零散的句子归类整理，使内容更有条理。',
+        '如果您希望将这段内容用于剧本、小说、配音或其他用途，我也可以根据具体场景进一步优化风格与节奏。',
+        '是否需要我继续深化某个部分？',
+    ]), 800)[0]
+    assert run3 == '她把信收好。'
+    entries = [
+        {'start': 0, 'end': 4, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 30, 'text': '密码是她自己设计的'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=30, start_row=1, end_row=1, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=30)
+    prose = '她被人砸晕后醒了过来，后来发现密码是她自己设计的。她把这件事讲完了，没有再回头。'
+    analysis = '\n'.join([
+        '您提供的这段内容看起来是一段影视剧或小说中的对话片段。',
+        '以下是对这段内容的简要分析和梳理：',
+        '季家（家族）',
+        '其他角色',
+        '季阿妍：',
+        prose,
+    ])
+    prompts: list[str] = []
+
+    def prefer_story(prompt: str) -> str:
+        prompts.append(prompt)
+        if '直接输出正文' in prompt:
+            return analysis
+        return prose
+
+    ranked = build_narration_plan(story, entries, llm=prefer_story, target_duration=20, language='zh')
+    assert '砸晕' in ranked.script
+    assert '您提供的' not in ranked.script and '季家（家族）' not in ranked.script
+
+    def only_analysis(prompt: str) -> str:
+        return analysis
+
+    saved = build_narration_plan(story, entries, llm=only_analysis, target_duration=20, language='zh')
+    assert '您提供的' not in saved.script and '以下是对这段内容' not in saved.script
+    assert '季家（家族）' not in saved.script and '其他角色' not in saved.script
+    assert '季阿妍：' not in saved.script
+    assert '砸晕' in saved.script
+
+
 def test_request_rejects_unknown_fields():
     with pytest.raises(Exception):
         NarrationRequest(style='compact_recap', target_duration=60, order='chronological', voice='zh-CN-YunxiNeural', speed=1, extra=True)

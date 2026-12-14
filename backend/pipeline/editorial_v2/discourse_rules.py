@@ -229,10 +229,15 @@ _LATIN_RE = re.compile(r"[A-Za-z]")
 
 
 def to_simplified_zh(text: str) -> str:
-    """Zero-dependency Traditional->Simplified Chinese character folding."""
+    """Zero-dependency Traditional->Simplified Chinese character folding.
+
+    乾隆 stays. 乾 otherwise folds to 干, which is what the character map says.
+    """
     if not text:
         return ""
-    return text.translate(_TRAD_TO_SIMP_TABLE)
+    protected = text.replace('乾隆', '\ue000隆')
+    converted = protected.translate(_TRAD_TO_SIMP_TABLE)
+    return converted.replace('\ue000', '乾')
 
 
 def strip_inline_noise_tags(text: str) -> tuple[str, bool, bool]:

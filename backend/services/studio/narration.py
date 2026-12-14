@@ -826,6 +826,9 @@ def _outline_score(text: str) -> int:
     analysis = raw.count('似乎') + raw.count('可能是') + raw.count('暗示')
     if analysis >= 2:
         score += 4
+    first_line = _content_lines(raw)[:1]
+    if first_line and _is_analysis_opener(first_line[0]):
+        score += 4
     return score
 
 
@@ -1087,6 +1090,9 @@ def _strip_stage_directions(text: str) -> str:
     for line in (text or '').splitlines():
         stripped = _strip_asterisks(line.strip())
         stripped = _strip_leading_action(stripped)
+        if _is_whole_paren_line(stripped):
+            continue
+        stripped = _unwrap_line_quotes(stripped)
         stripped = re.sub(r'【([^】\n]{0,40})】\s*[:：﹕∶]?', bracket, stripped)
         stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
         stripped = re.sub(r'\(([^)\n]{0,40})\)', paren, stripped)
@@ -1108,6 +1114,24 @@ def _strip_leading_directions(line: str) -> str:
         if not match or not _is_short_paren_direction(match.group(1)):
             return line
         line = line[match.end():]
+
+
+def _is_whole_paren_line(line: str) -> bool:
+    """（我轻轻叹了口气，…） on its own line. A paren inside a sentence stays."""
+    raw = (line or '').strip().strip('。！？!?')
+    if not raw or spoken_len(raw) > 80:
+        return False
+    return bool(re.fullmatch(r'[（(][^（）()]{1,80}[）)]', raw))
+
+
+def _unwrap_line_quotes(line: str) -> str:
+    """A speech line wrapped in quotes. Quotes inside a sentence stay."""
+    raw = (line or '').strip()
+    match = re.fullmatch(r'[“"「『](.+)[”"」』]([。！？!?]*)', raw)
+    if not match:
+        return raw
+    inner = match.group(1).strip()
+    return inner + (match.group(2) or '') if inner else raw
 
 
 def _is_bare_action_line(line: str) -> bool:
@@ -1218,7 +1242,7 @@ def _is_tail_meta(line: str) -> bool:
     # Only an offer to rewrite the draft. 如果你不愿意，我也可以帮你。 stays.
     if '如果你' in text and '我也可以' in text and any(word in text for word in ('风格', '版本', '调整', '修改', '润色', '改写')):
         return True
-    if '希望这个版本' in text or '如有需要' in text or text.startswith('如需'):
+    if '希望这个版本' in text or '如有需要' in text or '如需进一步扩展' in text:
         return True
     return False
 
@@ -1431,26 +1455,67 @@ def _is_meta_heading_line(line: str) -> bool:
     return any(word in label for word in _META_LABEL_WORDS)
 
 
+def _is_analysis_opener(line: str) -> bool:
+    """您提供的这段内容… / 以下是对这段内容的简要分析。"""
+    raw = (line or '').strip()
+    if any(phrase in raw for phrase in ('您提供的', '你提供的', '以下是对这段内容')):
+        return True
+    return '以下是' in raw and '分析' in raw
+
+
+def _starts_with_analysis(text: str) -> bool:
+    lines = _content_lines(text)
+    return bool(lines) and _is_analysis_opener(lines[0])
+
+
+def _is_notes_heading(line: str) -> bool:
+    """情感表达： / 情节连贯性： / 风格解析：. Not 语言更直接了。"""
+    raw = (line or '').strip().strip('「」『』“”"')
+    labels = (
+        '情感表达', '情节连贯性', '逻辑清晰', '风格解析',
+        '语言更流畅', '情感更细腻', '逻辑更清晰',
+    )
+    for label in labels:
+        if raw == label or raw.startswith(label + '：') or raw.startswith(label + ':'):
+            return True
+    return _is_meta_heading_line(raw)
+
+
 def _is_commentary_line(line: str) -> bool:
-    """The model talking about the writing, not a line of the story."""
+    """A sentence about the draft. Story lines that only share a word stay."""
     raw = (line or '').strip().strip('「」『』“”"')
     if not raw:
         return False
-    if raw[:1] in '：:':
+    if '这样的润色' in raw or '这段文字保留' in raw or '保持原意' in raw:
         return True
-    if raw.startswith(('语言更', '情感更', '逻辑更')):
+    if '如需进一步扩展' in raw:
         return True
-    if any(phrase in raw for phrase in ('这段文字', '整体风格', '适合用于', '使表达更')):
+    if '适合用于小说' in raw or '适合用于剧本' in raw or '适合用于影视' in raw:
         return True
-    if '增强' in raw and '表达' in raw:
+    if '整体风格偏向' in raw:
         return True
-    if re.search(r'需要我帮您.+吗', raw) or '如需进一步' in raw:
+    if raw[:1] in '：:' and any(word in raw for word in ('表达', '口语', '词汇', '润色', '原文')):
         return True
-    if '如果你有特定的' in raw and '我也可以' in raw:
+    if '如果你有特定的' in raw and any(word in raw for word in ('告诉我', '我也可以', '我可以进一步')):
         return True
-    if '如果你' in raw and '我也可以' in raw and any(word in raw for word in ('风格', '版本', '调整', '修改', '润色', '改写')):
+    if '如果您希望' in raw and '我也可以' in raw:
+        return True
+    if '是否需要我继续' in raw or '是否需要我深化' in raw or re.search(r'需要我帮您.+吗', raw):
+        return True
+    if '润色' in raw and any(word in raw for word in ('原意', '流畅', '细腻', '调整')):
         return True
     return False
+
+
+def _is_note_elaboration(line: str) -> bool:
+    """A sentence under a notes heading. 她指着纸上的这段文字说 stays."""
+    raw = (line or '').strip()
+    if not raw or re.match(r'^(她|他|我|你)', raw):
+        return False
+    return any(phrase in raw for phrase in (
+        '原文', '原意', '衔接', '归类', '条理', '语序', '画面感',
+        '人物性格', '情节发展', '零散的句子', '突兀', '语气词',
+    ))
 
 
 def _is_short_colon_heading(line: str) -> bool:
@@ -1463,17 +1528,20 @@ def _is_short_colon_heading(line: str) -> bool:
 
 
 def _trailing_commentary_at(lines: list[str]) -> int | None:
-    """Start of a notes suffix. Narration after the notes is not cut."""
-    index = len(lines) - 1
-    saw = False
-    while index >= 0 and _is_commentary_line(lines[index]):
-        saw = True
-        index -= 1
-    if not saw:
+    """A notes suffix only. A commentary phrase in the middle of the story stays."""
+    start = None
+    seen_marker = False
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        marker = _is_notes_heading(line) or _is_commentary_line(line)
+        if marker or (seen_marker and _is_note_elaboration(line)):
+            seen_marker = seen_marker or marker
+            start = index
+            continue
+        break
+    if not seen_marker:
         return None
-    if index >= 0 and (_is_short_colon_heading(lines[index]) or _is_meta_heading_line(lines[index])):
-        index -= 1
-    return index + 1
+    return start
 
 
 def _is_note_item(line: str) -> bool:
@@ -1508,7 +1576,7 @@ def _has_structural_junk(text: str) -> bool:
     lines = _content_lines(text)
     if not lines:
         return False
-    if _is_script_title(lines[0]):
+    if _is_script_title(lines[0]) or _is_analysis_opener(lines[0]):
         return True
     for line in lines:
         if _TIME_LINE.match(line) or _SECTION_HEADING.match(line) or _is_meta_heading_line(line):
@@ -1520,21 +1588,43 @@ def _has_structural_junk(text: str) -> bool:
     return bool(_repeated_long_labels(text))
 
 
-def _strip_format_lines(text: str) -> str:
-    """Drop whole lines that are not narration. Leave every other line untouched."""
+def _strip_structural_lines(text: str) -> str:
+    """Timestamps, section titles and draft labels. Not a commentary phrase in a story line."""
     raw_lines = _content_lines(text)
-    if not raw_lines:
-        return ''
-    end = _trailing_notes_at(raw_lines)
-    body = raw_lines if end is None else raw_lines[:end]
     kept: list[str] = []
     title_checked = False
-    for raw in body:
+    for raw in raw_lines:
         if not title_checked:
             title_checked = True
             if _is_script_title(raw):
                 continue
         if _TIME_LINE.match(raw) or _SECTION_HEADING.match(raw) or _is_meta_heading_line(raw) or _is_section_title_line(raw):
+            continue
+        kept.append(raw)
+    return '\n'.join(kept)
+
+
+def _strip_format_lines(text: str) -> str:
+    """Drop a trailing notes block, then the unambiguous non-narration lines."""
+    raw_lines = _content_lines(text)
+    if not raw_lines:
+        return ''
+    end = _trailing_notes_at(raw_lines)
+    body = raw_lines if end is None else raw_lines[:end]
+    return _strip_structural_lines('\n'.join(body))
+
+
+def _strip_analysis_draft(text: str) -> str:
+    """Drop the opening analysis and its headings. Story sentences stay."""
+    kept: list[str] = []
+    for raw in _content_lines(text):
+        if _is_analysis_opener(raw) or _is_section_title_line(raw) or _looks_like_heading(raw):
+            continue
+        if re.fullmatch(r'[\u4e00-\u9fff]{1,8}（[^）]{1,8}）', raw):
+            continue
+        if re.fullmatch(r'[\u4e00-\u9fffA-Za-z（）()]{1,12}\s*[:：]\s*', raw):
+            continue
+        if not re.search(r'[。！？!?]', raw) and not re.match(r'^(她|他|我|你)', raw) and spoken_len(raw) <= 8:
             continue
         kept.append(raw)
     return '\n'.join(kept)
@@ -1546,7 +1636,7 @@ def _clean_units(text: str) -> str:
     kept: list[str] = []
     changed = False
     for sentence in sentences:
-        cleaned = _strip_stage_directions(_strip_format_lines(sentence)).strip()
+        cleaned = _strip_stage_directions(_strip_structural_lines(sentence)).strip()
         if cleaned != sentence.strip():
             changed = True
         if cleaned:
@@ -1756,6 +1846,20 @@ def build_narration_plan(
             reasons.append('还是在评论稿子')
         if _user_chat_score(script) and '还是在跟用户聊天' not in reasons:
             reasons.append('还是在跟用户聊天')
+        if _starts_with_analysis(script):
+            others = [item for item in usable if not _starts_with_analysis(item[0])]
+            if others:
+                _index, (script, problems, notes, outline, script_labels, _junk) = min(
+                    enumerate(others),
+                    key=lambda pair: (*rank(pair[1]), pair[0]),
+                )
+                reasons = problems + [note for note in notes if note not in problems]
+            else:
+                script = _strip_analysis_draft(script)
+                if not script.strip():
+                    raise ValueError('unusable narration')
+                if '还是提纲分析，不是口播' not in reasons:
+                    reasons.append('还是提纲分析，不是口播')
         if _is_subtitle_dump(script) or subtitle_overlap(script, source_text) > 0.90:
             raise ValueError('unusable narration')
         if _roleplay_score(script) >= 2 and '还是第一人称在演角色' not in reasons:
@@ -1921,7 +2025,7 @@ def _scrub_segment_text(text: str, *, simplified: bool) -> str:
     """Unambiguous junk only. Used when an already saved plan is opened or rendered."""
     from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
     cleaned = to_simplified_zh(text) if simplified else (text or '')
-    cleaned = _strip_format_lines(cleaned)
+    cleaned = _strip_structural_lines(cleaned)
     cleaned = _strip_stage_directions(cleaned)
     lines: list[str] = []
     for line in cleaned.splitlines():
@@ -1945,6 +2049,21 @@ def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan
         if text != segment.text:
             changed = True
         cleaned_segments.append((segment, text))
+    flat: list[tuple[int, str]] = []
+    for index, (_segment, text) in enumerate(cleaned_segments):
+        for line in _content_lines(text):
+            flat.append((index, line))
+    cut = _trailing_notes_at([line for _index, line in flat])
+    if cut is not None:
+        flat = flat[:cut]
+        changed = True
+        rebuilt: dict[int, list[str]] = {}
+        for index, line in flat:
+            rebuilt.setdefault(index, []).append(line)
+        cleaned_segments = [
+            (segment, '\n'.join(rebuilt.get(index, [])))
+            for index, (segment, _text) in enumerate(cleaned_segments)
+        ]
     end = len(cleaned_segments)
     while end > 0 and not cleaned_segments[end - 1][1].strip() and cleaned_segments[end - 1][0].audio_mode != 'original':
         end -= 1
