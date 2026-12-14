@@ -725,11 +725,17 @@ def _ask_llm(caller, prompt: str, *, high: int) -> str:
 
 
 _DIRECTION_HINTS = (
-    '轻轻', '慢慢', '眼神', '微笑', '叹气', '拍了拍', '拍拍手', '点头', '摇头', '沉默',
+    '轻轻', '慢慢', '眼神', '微笑', '叹气', '拍了拍', '拍拍手', '拍拍', '点头', '摇头', '沉默',
     '转身', '顿了', '语气', '慈爱', '威严', '动作', '表情', '镜头', '画外', '旁白',
-    '低声', '停顿', '皱眉', '冷笑', '哽咽', '深吸', '摆手', '低头', '抬头', '闭眼',
-    '凑近', '扶着', '拉着',
+    '低声', '轻声', '停顿', '皱眉', '冷笑', '哽咽', '深吸', '摆手', '低头', '抬头', '闭眼',
+    '凑近', '扶着', '拉着', '笑着', '不好意思', '开心', '小声',
 )
+# A name of 1–6 characters at the start of a line, then a colon: 我： / 小院： / 【旁白】：
+_SPEAKER_LABEL = re.compile(
+    r'^(?:【[\u4e00-\u9fffA-Za-z]{1,6}】|「[\u4e00-\u9fffA-Za-z]{1,6}」|[\u4e00-\u9fffA-Za-z]{1,6})\s*[:：]\s*'
+)
+# List indexes are a small N. or N、. A year like 2025.12 is not one.
+_LIST_MARKER = re.compile(r'^(?:[-•]|\*(?=\s)|(?<!\d)[1-9]\d{0,2}(?!\d)\s*[.、](?!\d)|（[1-9]\d?）)\s*')
 _ROLE_MARKERS = ('我这当', '我这老', '老太婆', '老娘', '老身', '本宫', '哀家', '小丫头')
 
 
@@ -739,7 +745,17 @@ def _is_direction(inner: str) -> bool:
         return True
     if any(hint in text for hint in _DIRECTION_HINTS):
         return True
-    return bool(re.match(r'^(轻轻|慢慢|突然|默默|微笑|叹气|点头|摇头|转身|低头|抬头)', text))
+    return bool(re.match(r'^(轻轻|慢慢|突然|默默|微笑|叹气|点头|摇头|转身|低头|抬头|轻声|笑着|开心地)', text))
+
+
+def _is_short_paren_direction(inner: str) -> bool:
+    """A short stage note. Years and longer asides stay."""
+    text = (inner or '').strip()
+    if not text or spoken_len(text) > 12:
+        return False
+    if re.search(r'\d', text) or '年' in text:
+        return False
+    return _is_direction(text)
 
 
 _EMOJI = re.compile(
@@ -755,7 +771,7 @@ def _outline_score(text: str) -> int:
     score = 0
     if re.search(r'(?m)^\s*#{1,6}\s+\S', raw):
         score += 5
-    bullets = len(re.findall(r'(?m)^\s*(?:[-•]|\d+\s*[.、]|（\d+）)\s+\S', raw))
+    bullets = len(re.findall(r'(?m)^\s*(?:[-•]|(?<!\d)[1-9]\d{0,2}(?!\d)\s*[.、](?!\d)|（[1-9]\d?）)\s+\S', raw))
     score += min(8, bullets) * 2
     structural = score
     for phrase in ('核心矛盾', '情感冲突', '陷入矛盾', '角色更加复杂'):
@@ -787,7 +803,9 @@ def _strip_markdown(text: str) -> str:
     for line in (text or '').splitlines():
         stripped = _EMOJI.sub('', line).strip()
         stripped = re.sub(r'^\s*#{1,6}\s*', '', stripped)
-        stripped = re.sub(r'^\s*(?:[-•]|\*(?=\s)|\d+\s*[.、]|（\d+）)\s*', '', stripped)
+        # "#1 她回来了。" leaves a bare index after the hash is removed.
+        stripped = re.sub(r'^(?<!\d)[1-9]\d{0,2}(?!\d)\s+(?!\d)', '', stripped)
+        stripped = _LIST_MARKER.sub('', stripped)
         stripped = re.sub(r'\*\*([^*\n]+)\*\*', lambda match: '' if _is_direction(match.group(1)) else match.group(1), stripped)
         stripped = re.sub(r'__([^_\n]+)__', r'\1', stripped)
         stripped = stripped.strip()
@@ -808,19 +826,53 @@ def _finalize_spoken(text: str) -> str:
     return cleaned.strip()
 
 
+def _speaker_label_count(text: str) -> int:
+    return sum(1 for line in (text or '').splitlines() if _SPEAKER_LABEL.match(line.strip()))
+
+
+def _strip_speaker_labels(text: str) -> str:
+    lines = []
+    for line in (text or '').splitlines():
+        stripped = _SPEAKER_LABEL.sub('', line.strip())
+        if stripped:
+            lines.append(stripped)
+    return '\n'.join(lines)
+
+
+def _replace_asterisk_span(inner: str, *, whole_line: bool) -> str:
+    if whole_line or _is_direction(inner):
+        return ''
+    return inner
+
+
+def _strip_asterisks(line: str) -> str:
+    """Drop a *...* span only when it is a stage direction or the whole line."""
+    whole = re.fullmatch(r'\s*[*＊]{1,2}([^*＊\n]{1,120})[*＊]{1,2}\s*', line)
+    if whole:
+        return _replace_asterisk_span(whole.group(1), whole_line=True)
+    def repl(match: re.Match) -> str:
+        return _replace_asterisk_span(match.group(1), whole_line=False)
+    return re.sub(r'[*＊]{1,2}([^*＊\n]{1,120})[*＊]{1,2}', repl, line)
+
+
 def _strip_stage_directions(text: str) -> str:
     """Drop role-play stage directions so they are never shown or spoken."""
     def paren(match: re.Match) -> str:
-        return '' if _is_direction(match.group(1)) else match.group(0)
+        return '' if _is_short_paren_direction(match.group(1)) else match.group(0)
 
-    cleaned = re.sub(r'\*{1,2}[^*\n]{1,120}\*{1,2}', '', text or '')
-    cleaned = re.sub(r'＊{1,2}[^＊\n]{1,120}＊{1,2}', '', cleaned)
-    cleaned = re.sub(r'【[^】\n]{0,80}】', '', cleaned)
-    cleaned = re.sub(r'（([^）\n]{0,80})）', paren, cleaned)
-    cleaned = re.sub(r'\(([^)\n]{0,80})\)', paren, cleaned)
+    def bracket(match: re.Match) -> str:
+        inner = match.group(1)
+        if re.search(r'\d', inner):
+            return match.group(0)
+        return '' if _is_direction(inner) else match.group(0)
+
     lines = []
-    for line in cleaned.splitlines():
-        stripped = line.strip()
+    for line in (text or '').splitlines():
+        stripped = _strip_asterisks(line.strip())
+        stripped = re.sub(r'【([^】\n]{0,40})】', bracket, stripped)
+        stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
+        stripped = re.sub(r'\(([^)\n]{0,40})\)', paren, stripped)
+        stripped = stripped.strip()
         if not re.search(r'[\u4e00-\u9fffA-Za-z0-9]', stripped):
             continue
         lines.append(stripped)
@@ -898,18 +950,22 @@ def _trim_to_high(text: str, high: int) -> str:
     return ''.join(kept)
 
 
-def _prepare_draft(text: str, high: int) -> tuple[str, list[str], int]:
-    """Strip markdown and stage directions, drop near-duplicates, then shorten from the end."""
+def _prepare_draft(text: str, high: int) -> tuple[str, list[str], int, int]:
+    """Strip markdown, speaker labels and stage directions, then shorten from the end."""
     notes: list[str] = []
     clipped = text or ''
     ceiling = max(high * 4, 800)
     if len(clipped) > ceiling:
         clipped = clipped[:ceiling]
     outlined = _outline_score(clipped)
+    script_labels = _speaker_label_count(clipped)
     marked = _strip_markdown(clipped)
     if marked != clipped.strip():
         notes.append('已去掉提纲符号')
         clipped = marked
+    spoken = _strip_speaker_labels(clipped)
+    if spoken != clipped.strip():
+        clipped = spoken
     stripped = _strip_stage_directions(clipped)
     if stripped != clipped.strip():
         notes.append('已去掉动作提示')
@@ -922,7 +978,7 @@ def _prepare_draft(text: str, high: int) -> tuple[str, list[str], int]:
     trimmed = _trim_to_high(clipped, high)
     if spoken_len(trimmed) < before:
         notes.append(f'有 {before} 个字，超过 {high}，已按句子截短')
-    return trimmed, notes, outlined
+    return trimmed, notes, outlined, script_labels
 
 
 def _soft_problem(item: str) -> bool:
@@ -997,12 +1053,12 @@ def build_narration_plan(
     def problems_of(text: str) -> list[str]:
         return _commentary_problems(text, source_text, low, high, doc.rows)
 
-    def take(raw: str) -> tuple[str, list[str], list[str], int]:
-        text, notes, outline = _prepare_draft(clean(raw), high)
-        return text, problems_of(text), notes, outline
+    def take(raw: str) -> tuple[str, list[str], list[str], int, int]:
+        text, notes, outline, script_labels = _prepare_draft(clean(raw), high)
+        return text, problems_of(text), notes, outline, script_labels
 
-    def rank(item: tuple[str, list[str], list[str], int]) -> tuple:
-        text, problems, notes, outline = item
+    def rank(item: tuple[str, list[str], list[str], int, int]) -> tuple:
+        text, problems, notes, outline, script_labels = item
         length = spoken_len(text)
         if length < low:
             distance = low - length
@@ -1012,13 +1068,24 @@ def build_narration_plan(
             distance = 0
         severe = [problem for problem in problems if not _soft_problem(problem)]
         stitched = subtitle_overlap(text, source_text) >= 0.62
-        # An outline loses to prose, and role-play loses to a third-person draft.
-        return (len(severe), outline, _roleplay_score(text), int(stitched), distance, len(problems) + len(notes))
+        far_short = length < int(low * 0.5) and (_roleplay_score(text) > 0 or text.count('我') >= 2)
+        # Outline and script dialogue lose to prose. A short first-person
+        # description loses to a longer usable draft.
+        return (
+            len(severe),
+            1 if script_labels >= 2 else 0,
+            outline,
+            1 if far_short else 0,
+            _roleplay_score(text),
+            int(stitched),
+            distance,
+            len(problems) + len(notes),
+        )
 
     script = ''
     quality_warning = False
     try:
-        attempts: list[tuple[str, list[str], list[str], int]] = []
+        attempts: list[tuple[str, list[str], list[str], int, int]] = []
         current = take(_ask_llm(
             caller, _write_prompt(block, style, style_prompt, low, high, simplified=simplified), high=high,
         ))
@@ -1040,13 +1107,15 @@ def build_narration_plan(
         usable = [item for item in attempts if _draft_usable(item[0], source_text, low)]
         if not usable:
             raise ValueError('unusable narration')
-        _index, (script, problems, notes, outline) = min(
+        _index, (script, problems, notes, outline, script_labels) = min(
             enumerate(usable),
             key=lambda pair: (*rank(pair[1]), pair[0]),
         )
         reasons = problems + [note for note in notes if note not in problems]
         if outline >= 4 and '还是提纲分析，不是口播' not in reasons:
             reasons.append('还是提纲分析，不是口播')
+        if script_labels >= 2 and '还是剧本对白' not in reasons:
+            reasons.append('还是剧本对白')
         if _roleplay_score(script) >= 2 and '还是第一人称在演角色' not in reasons:
             reasons.append('还是第一人称在演角色')
         if reasons:

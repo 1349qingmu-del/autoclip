@@ -813,13 +813,13 @@ def test_stage_directions_near_duplicates_and_roleplay_stay_out_of_the_script():
         '【镜头推近】'
         '密码是她自己设计的。'
     )
-    cleaned, notes, _outline = _prepare_draft(raw, 800)
+    cleaned, notes, _outline, _labels = _prepare_draft(raw, 800)
     assert '*' not in cleaned and '＊' not in cleaned
     assert '轻轻拍' not in cleaned and '镜头推近' not in cleaned and '轻轻叹' not in cleaned
     assert '砸晕' in cleaned and '密码是她自己设计的' in cleaned
     assert any('动作' in note for note in notes)
     near = '你要是想吃鱼，我这就给你挑挑刺，不许哭鼻子啊。你要是想吃鱼，我这就给你挑挑刺，不许哭鼻子。'
-    deduped, _notes, _outline = _prepare_draft(near, 800)
+    deduped, _notes, _outline, _labels = _prepare_draft(near, 800)
     assert deduped.count('挑挑刺') == 1
     long = '开头这一句必须留下。中间这句也可以留着。最后这一句就从结尾丢掉。'
     trimmed = _trim_to_high(long, spoken_len('开头这一句必须留下。') + 4)
@@ -875,7 +875,7 @@ def test_markdown_outline_loses_to_prose_and_is_not_spoken():
         '- 阿妍作为母亲，因此陷入矛盾，角色更加复杂。\n'
         '（1） 这可能导致两个人的关系更紧张。\n'
     )
-    cleaned, notes, score = _prepare_draft(outline, 800)
+    cleaned, notes, score, _labels = _prepare_draft(outline, 800)
     assert score >= 4
     assert '#' not in cleaned and '📌' not in cleaned
     assert '核心矛盾' not in cleaned
@@ -920,6 +920,84 @@ def test_markdown_outline_loses_to_prose_and_is_not_spoken():
     empty = build_narration_plan(story, entries, llm=lambda _prompt: '### 📌\n1.\n- \n', target_duration=20, language='zh')
     assert empty.plan_source == 'fallback'
     assert '不是成品解说' in empty.message
+
+
+def test_script_labels_dates_and_emphasis_are_cleaned():
+    from backend.services.studio.narration import _prepare_draft, spoken_len
+    script = (
+        '我一边吃着雪鱼，一边看着蓝秘书和小院小姐。\n'
+        '我：（轻声）哎呀，这小院真是个聪明的孩子。\n'
+        '小院：我就是想多学点东西，以后能帮上忙。\n'
+        '我：（拍拍她的头）好孩子，你这样懂事。\n'
+        '小院：（有些不好意思）我们还没确定具体时间。\n'
+        '【旁白】：她没有再说话。\n'
+    )
+    cleaned, _notes, _outline, labels = _prepare_draft(script, 800)
+    assert labels >= 2
+    assert '轻声' not in cleaned and '拍拍她的头' not in cleaned and '有些不好意思' not in cleaned
+    assert not any(line.startswith(('我：', '小院：', '【旁白】')) for line in cleaned.splitlines())
+    assert '聪明的孩子' in cleaned and '帮上忙' in cleaned and '没有再说话' in cleaned
+    assert '（2025年）' in _prepare_draft('她在（2025年）回来了。', 800)[0]
+    assert '2025.12' in _prepare_draft('2025.12 那天她回来了。', 800)[0]
+    assert _prepare_draft('他说*你好*。', 800)[0] == '他说你好。'
+    assert '轻轻拍' not in _prepare_draft('*轻轻拍了拍手，眼神中带着一丝慈爱和威严*', 800)[0]
+    assert _prepare_draft('#1 她回来了。', 800)[0] == '她回来了。'
+
+    entries = [
+        {'start': 0, 'end': 4, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 30, 'text': '密码是她自己设计的'},
+        {'start': 30, 'end': 40, 'text': '两家并没有关系'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=40, start_row=1, end_row=2, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=40)
+    prose = (
+        '她被人砸晕后醒了过来，醒来才去核对那组密码。'
+        '核对到一半，她发现密码是她自己设计的，两家并没有关系。'
+        '她把这件事按顺序讲完，没有跳过密码是怎么来的。'
+    )
+    short_me = (
+        '我看着她，我觉得她很聪明。我点了点头，我心里很高兴。'
+        '我又看了她一眼，我觉得这个孩子以后能帮上忙，我决定照顾她。'
+        '我记得她刚才还在问密码，我没有把答案直接告诉她，我只是笑了笑。'
+        '我坐回椅子上，我把雪鱼又夹了一筷子，我觉得今天的话已经够她记住了。我没有再多说一句。'
+    )
+    assert 126 <= spoken_len(short_me) < 210
+
+    def prefer_prose(prompt: str) -> str:
+        if '直接输出正文' in prompt:
+            return script
+        return prose
+
+    chosen = build_narration_plan(story, entries, llm=prefer_prose, target_duration=20, language='zh')
+    assert chosen.plan_source == 'llm'
+    assert '砸晕' in chosen.script
+    assert '我：' not in chosen.script and '轻声' not in chosen.script
+
+    only_script = build_narration_plan(story, entries, llm=lambda _prompt: script, target_duration=20, language='zh')
+    assert only_script.plan_source == 'llm'
+    assert '还是剧本对白' in only_script.message
+    assert '我：' not in only_script.script and '轻声' not in only_script.script
+
+    longer = (
+        '她被人砸晕后醒了过来，醒来第一件事就是去核对那组密码。'
+        '核对到一半，她发现密码是她自己设计的，两家并没有关系。'
+        '她没有把这件事藏起来，而是按时间把前因后果讲完。'
+        '从她醒来的那一刻，到密码被打开，中间没有跳过任何一段。'
+        '别人还以为两家早有牵连，查下来却并没有关系。'
+        '她把设计密码的经过又说了一遍，听的人这才安静下来。'
+        '故事到这里才算对齐，开头的那一摔和后来的密码是同一件事。'
+    )
+    def prefer_longer(prompt: str) -> str:
+        if '直接输出正文' in prompt:
+            return short_me
+        return longer
+
+    ranked = build_narration_plan(story, entries, llm=prefer_longer, target_duration=90, speed=1.2, language='zh')
+    assert '砸晕' in ranked.script
+    assert spoken_len(ranked.script) > spoken_len(short_me)
 
 
 def test_request_rejects_unknown_fields():
