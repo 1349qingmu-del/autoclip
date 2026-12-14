@@ -672,6 +672,26 @@ def test_empty_fallback_is_retried_inside_the_job(tmp_path, monkeypatch):
     assert not failed.get('script')
     assert not failed.get('segments')
 
+    kept_segment = NarrationSegment(
+        id='n1', beat_id='r0', audio_mode='narration', text='她上次把故事讲完了。', start=0, end=4, start_row=0, end_row=0,
+    )
+    store.directory('retry-keep').mkdir(parents=True)
+    store.write('retry-keep', {
+        'story_map': story,
+        'narration': {
+            'status': 'running',
+            'run_id': 'run3',
+            '_kept_script': '她上次把故事讲完了。',
+            '_kept_segments': [kept_segment.model_dump()],
+        },
+    })
+    run_narration_job('retry-keep', 'run3', request)
+    kept = store.read('retry-keep')['narration']
+    assert kept['status'] == 'completed'
+    assert '她上次把故事讲完了' in kept['script']
+    assert kept['quality_warning'] is True
+    assert '提纲分析' in kept['message']
+
 
 def _until(sentence: str, count: int) -> str:
     from backend.services.studio.narration import spoken_len
@@ -911,11 +931,9 @@ def test_markdown_outline_loses_to_prose_and_is_not_spoken():
     assert all('#' not in segment.text and '📌' not in segment.text and not segment.text.startswith('-') for segment in plan.segments)
 
     only = build_narration_plan(story, entries, llm=lambda _prompt: outline, target_duration=20, language='zh')
-    assert only.plan_source == 'llm'
-    assert only.quality_warning is True
-    assert '提纲' in only.message
-    assert '#' not in only.script
-    assert all('#' not in segment.text and not segment.text.startswith(('-', '*', '•')) for segment in only.segments)
+    assert only.plan_source == 'fallback'
+    assert '不是成品解说' in only.message
+    assert not (only.script or '').strip()
 
     empty = build_narration_plan(story, entries, llm=lambda _prompt: '### 📌\n1.\n- \n', target_duration=20, language='zh')
     assert empty.plan_source == 'fallback'
@@ -1422,10 +1440,10 @@ def test_actions_outlines_repeats_and_saved_plans():
         return outline
 
     saved = build_narration_plan(story, entries, llm=only_outline, target_duration=20, language='zh')
-    assert '主要人物与关系' not in saved.script and '情节与主题' not in saved.script
-    assert '似乎' in saved.script
-    assert '提纲' in saved.message
-    assert sum(1 for prompt in prompts if '不要提纲' in prompt) == 1
+    assert saved.plan_source == 'fallback'
+    assert '不是成品解说' in saved.message
+    assert '似乎' not in (saved.script or '')
+    assert '主要人物' not in (saved.script or '')
 
     junk_segments = [
         NarrationSegment(id='n1', beat_id='r0', audio_mode='narration', text='微', start=0, end=1, play_start=0, play_end=1),
@@ -1507,7 +1525,9 @@ def test_parentheticals_quotes_and_trailing_notes_only():
     from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
     from backend.services.studio.narration import _align_segments, _prepare_draft, _sentences
     assert to_simplified_zh('乾隆') == '乾隆'
-    assert to_simplified_zh('乾坤') == '干坤'
+    assert to_simplified_zh('乾坤') == '乾坤'
+    assert to_simplified_zh('乾脆') == '干脆'
+    assert to_simplified_zh('乾净') == '干净'
     script = '\n'.join([
         '（我轻轻叹了口气，眼神中带着几分慈爱和责备）',
         '“季税央，你这孩子，怎么又不听话了？她把碗放下了。”',
@@ -1597,10 +1617,86 @@ def test_parentheticals_quotes_and_trailing_notes_only():
         return analysis
 
     saved = build_narration_plan(story, entries, llm=only_analysis, target_duration=20, language='zh')
-    assert '您提供的' not in saved.script and '以下是对这段内容' not in saved.script
-    assert '季家（家族）' not in saved.script and '其他角色' not in saved.script
-    assert '季阿妍：' not in saved.script
-    assert '砸晕' in saved.script
+    assert saved.plan_source == 'fallback'
+    assert '不是成品解说' in saved.message
+    assert '您提供的' not in (saved.script or '')
+    assert '砸晕' not in (saved.script or '')
+
+
+def test_analysis_shape_parentheses_quotes_and_qian():
+    from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
+    from backend.services.studio.narration import NarrationPlan, NarrationSegment, _has_structural_junk, _prepare_draft, _scrub_plan
+    assert to_simplified_zh('乾坤') == '乾坤'
+    assert to_simplified_zh('乾隆年间') == '乾隆年间'
+    for line in (
+        '（她说她不会回来了。）',
+        '（那年冬天，她离开了家。）',
+        '（她再也没有回来）',
+    ):
+        cleaned = _prepare_draft(line, 800)[0]
+        assert '（' not in cleaned and '）' not in cleaned
+        assert cleaned.strip('。') == line.strip('（）。')
+    assert _prepare_draft('（她说她不会回来了。）她转身走了。', 800)[0] == '她说她不会回来了。她转身走了。'
+    assert _prepare_draft('她走了。（她说她不会回来了。）', 800)[0] == '她走了。她说她不会回来了。'
+    assert _prepare_draft('“你走吧。” “我不走。”', 800)[0] == '“你走吧。” “我不走。”'
+    for line in (
+        '她保持原意，没有改口。',
+        '他一直保持原意。',
+        '她说的话保持原意。',
+        '您提供的帮助让她很感动。',
+    ):
+        text, _notes, _outline, _labels, junk = _prepare_draft(line, 800)
+        assert line in text
+        assert junk is False
+    assert _prepare_draft('她走了。\n这样的润色让她很满意。', 800)[0].count('她') == 2
+    offer = _prepare_draft('她终于说出了心里话。\n如果你有特定的风格，告诉我。', 800)[0]
+    assert '心里话' in offer and '告诉我' in offer
+    analysis = '\n'.join([
+        '这段文字看起来像是一个剧本或对话片段，包含了许多时间戳和角色之间的互动。',
+        '主要内容概述',
+        '以下是一些关键点的梳理：',
+        '季税央（可能是家族中的男性成员），暗示这可能是一档真人秀。',
+    ])
+    entries = [
+        {'start': 0, 'end': 4, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 30, 'text': '密码是她自己设计的'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=30, start_row=1, end_row=1, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=30)
+    prose = '她被人砸晕后醒了过来，后来发现密码是她自己设计的。她把这件事讲完了，没有再回头。'
+
+    def prefer_story(prompt: str) -> str:
+        if '直接输出正文' in prompt:
+            return analysis
+        return prose
+
+    ranked = build_narration_plan(story, entries, llm=prefer_story, target_duration=20, language='zh')
+    assert '砸晕' in ranked.script
+    assert '主要内容概述' not in ranked.script and '真人秀' not in ranked.script
+    only = build_narration_plan(story, entries, llm=lambda _prompt: analysis, target_duration=20, language='zh')
+    assert only.plan_source == 'fallback'
+    assert '不是成品解说' in only.message
+    assert '真人秀' not in (only.script or '')
+    old = NarrationPlan(
+        status='completed',
+        script=analysis,
+        message='还是提纲分析，不是口播',
+        segments=[
+            NarrationSegment(id='n1', beat_id='r0', audio_mode='narration', text='您提供的这段内容看来是对话。', start=0, end=2, play_start=0, play_end=2),
+            NarrationSegment(id='n2', beat_id='r1', audio_mode='narration', text='以下是对这段内容的简要分析和梳理：', start=2, end=3, play_start=2, play_end=3),
+            NarrationSegment(id='n3', beat_id='r2', audio_mode='narration', text='季家（家族）', start=3, end=4, play_start=3, play_end=4),
+            NarrationSegment(id='n4', beat_id='r3', audio_mode='narration', text='其他角色', start=4, end=5, play_start=4, play_end=5),
+            NarrationSegment(id='n5', beat_id='r4', audio_mode='narration', text='季阿妍：从内容来看，似乎涉及一场选亲。', start=5, end=8, play_start=5, play_end=8),
+        ],
+    )
+    scrubbed, changed = _scrub_plan(old, simplified=True)
+    assert changed
+    assert not any(segment.text.strip() for segment in scrubbed.segments)
+    assert '季阿妍' not in scrubbed.script
+    assert _has_structural_junk('您提供的帮助让她很感动。') is False
 
 
 def test_request_rejects_unknown_fields():

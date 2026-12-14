@@ -826,8 +826,7 @@ def _outline_score(text: str) -> int:
     analysis = raw.count('似乎') + raw.count('可能是') + raw.count('暗示')
     if analysis >= 2:
         score += 4
-    first_line = _content_lines(raw)[:1]
-    if first_line and _is_analysis_opener(first_line[0]):
+    if _is_analysis_draft(raw):
         score += 4
     return score
 
@@ -1090,8 +1089,7 @@ def _strip_stage_directions(text: str) -> str:
     for line in (text or '').splitlines():
         stripped = _strip_asterisks(line.strip())
         stripped = _strip_leading_action(stripped)
-        if _is_whole_paren_line(stripped):
-            continue
+        stripped = _rewrite_parentheses(stripped)
         stripped = _unwrap_line_quotes(stripped)
         stripped = re.sub(r'【([^】\n]{0,40})】\s*[:：﹕∶]?', bracket, stripped)
         stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
@@ -1116,22 +1114,67 @@ def _strip_leading_directions(line: str) -> str:
         line = line[match.end():]
 
 
-def _is_whole_paren_line(line: str) -> bool:
-    """（我轻轻叹了口气，…） on its own line. A paren inside a sentence stays."""
-    raw = (line or '').strip().strip('。！？!?')
-    if not raw or spoken_len(raw) > 80:
+def _is_stage_parenthetical(inner: str) -> bool:
+    """An action, gesture, tone or camera note. A story fact inside parentheses stays."""
+    text = (inner or '').strip().strip('。！？!?')
+    if not text:
+        return True
+    if re.match(r'^(她|他)', text) and not any(word in text for word in ('镜头', '画外', '眼神', '语气')):
         return False
-    return bool(re.fullmatch(r'[（(][^（）()]{1,80}[）)]', raw))
+    if any(word in text for word in ('镜头', '画外', '眼神', '语气')):
+        return True
+    if re.match(r'^我', text) and re.search(r'(叹|看向|转过|转头|说道|感慨|笑|点头|摇头|站起|坐回|拿起)', text):
+        return True
+    if _is_short_paren_direction(text):
+        return True
+    return False
+
+
+def _is_story_parenthetical(inner: str) -> bool:
+    """（她说她不会回来了。） is narration. （2025年） and （修改版） stay marked."""
+    text = (inner or '').strip().strip('。！？!?')
+    if not text or _is_stage_parenthetical(text):
+        return False
+    if re.match(r'^(她|他|那年|一日|有一天)', text):
+        return True
+    return bool(re.search(r'(说|离开|回来|走了|知道)', text))
+
+
+def _rewrite_parentheses(line: str) -> str:
+    """Drop a stage-direction parenthesis. Keep a story fact and remove only the marks."""
+    def replace(match: re.Match) -> str:
+        inner = match.group(1).strip()
+        if _is_stage_parenthetical(inner):
+            return ''
+        if _is_story_parenthetical(inner):
+            return inner
+        return match.group(0)
+
+    return re.sub(r'[（(]([^（）()\n]{0,120})[）)]', replace, line or '')
 
 
 def _unwrap_line_quotes(line: str) -> str:
-    """A speech line wrapped in quotes. Quotes inside a sentence stay."""
+    """Remove one pair of quotes only when that pair wraps the whole line."""
     raw = (line or '').strip()
-    match = re.fullmatch(r'[“"「『](.+)[”"」』]([。！？!?]*)', raw)
-    if not match:
-        return raw
-    inner = match.group(1).strip()
-    return inner + (match.group(2) or '') if inner else raw
+    pairs = (('“', '”'), ('"', '"'), ('「', '」'), ('『', '』'))
+    for opener, closer in pairs:
+        if raw.count(opener) != 1 or raw.count(closer) != 1:
+            continue
+        if not raw.startswith(opener):
+            continue
+        tail = ''
+        body = raw[1:]
+        if body.endswith(closer):
+            body = body[:-1]
+        elif len(body) >= 2 and body[-2] == closer and body[-1] in '。！？!?':
+            tail = body[-1]
+            body = body[:-2]
+        else:
+            continue
+        body = body.strip()
+        if body:
+            return body + tail
+    return raw
 
 
 def _is_bare_action_line(line: str) -> bool:
@@ -1456,11 +1499,53 @@ def _is_meta_heading_line(line: str) -> bool:
 
 
 def _is_analysis_opener(line: str) -> bool:
-    """您提供的这段内容… / 以下是对这段内容的简要分析。"""
+    """The model addressing the user about the supplied material, not 您提供的帮助."""
     raw = (line or '').strip()
-    if any(phrase in raw for phrase in ('您提供的', '你提供的', '以下是对这段内容')):
+    if any(phrase in raw for phrase in ('您提供的这段', '你提供的这段', '以下是对这段内容', '以下是对这段文字')):
         return True
     return '以下是' in raw and '分析' in raw
+
+
+def _is_outline_heading_line(line: str) -> bool:
+    """主要内容概述 / 以下是一些关键点的梳理： on its own line."""
+    raw = (line or '').strip().strip('「」『』“”"')
+    if not raw or re.search(r'[。！？!?]', raw):
+        return False
+    if re.search(r'(梳理|概述)\s*[:：]?\s*$', raw) and spoken_len(raw) <= 24:
+        return True
+    if re.search(r'分析\s*[:：]\s*$', raw) and spoken_len(raw) <= 24:
+        return True
+    return _is_section_title_line(raw)
+
+
+def _analyses_supplied_text(line: str) -> bool:
+    """这段文字看起来像是一个剧本. 这段文字是她母亲留下的 is a story fact."""
+    raw = (line or '').strip()
+    if not any(phrase in raw for phrase in ('这段文字', '这段内容', '这个片段')):
+        return False
+    if any(phrase in raw for phrase in ('留下', '写的', '指着', '写下', '读了')):
+        return False
+    return any(phrase in raw for phrase in ('看起来', '像是', '包含了', '梳理', '分析', '时间戳', '互动'))
+
+
+def _is_speculative_commentary(line: str) -> bool:
+    raw = (line or '').strip()
+    return any(phrase in raw for phrase in ('可能是', '暗示', '似乎涉及'))
+
+
+def _is_analysis_draft(text: str) -> bool:
+    """An outline or commentary on the source, judged by shape rather than one opening phrase."""
+    lines = _content_lines(text)
+    if not lines:
+        return False
+    if any(_is_analysis_opener(line) for line in lines[:3]):
+        return True
+    headings = sum(1 for line in lines if _is_outline_heading_line(line))
+    about = sum(1 for line in lines if _analyses_supplied_text(line))
+    speculative = sum(1 for line in lines if _is_speculative_commentary(line))
+    if headings >= 1 and (about >= 1 or speculative >= 1):
+        return True
+    return about >= 1 and speculative >= 1
 
 
 def _starts_with_analysis(text: str) -> bool:
@@ -1486,7 +1571,11 @@ def _is_commentary_line(line: str) -> bool:
     raw = (line or '').strip().strip('「」『』“”"')
     if not raw:
         return False
-    if '这样的润色' in raw or '这段文字保留' in raw or '保持原意' in raw:
+    if re.match(r'^(她|他)', raw) or '让她' in raw or '让他' in raw:
+        return False
+    if '这样的润色' in raw and any(phrase in raw for phrase in ('原意', '流畅', '细腻', '自然', '优美')):
+        return True
+    if '这段文字保留' in raw:
         return True
     if '如需进一步扩展' in raw:
         return True
@@ -1496,7 +1585,7 @@ def _is_commentary_line(line: str) -> bool:
         return True
     if raw[:1] in '：:' and any(word in raw for word in ('表达', '口语', '词汇', '润色', '原文')):
         return True
-    if '如果你有特定的' in raw and any(word in raw for word in ('告诉我', '我也可以', '我可以进一步')):
+    if '如果你有特定的' in raw and any(word in raw for word in ('我也可以', '我可以进一步', '调整')):
         return True
     if '如果您希望' in raw and '我也可以' in raw:
         return True
@@ -1846,20 +1935,19 @@ def build_narration_plan(
             reasons.append('还是在评论稿子')
         if _user_chat_score(script) and '还是在跟用户聊天' not in reasons:
             reasons.append('还是在跟用户聊天')
-        if _starts_with_analysis(script):
-            others = [item for item in usable if not _starts_with_analysis(item[0])]
-            if others:
+        if outline >= 4 or _is_analysis_draft(script):
+            spoken = [
+                item for item in usable
+                if item[3] < 4 and not _is_analysis_draft(item[0])
+            ]
+            if spoken:
                 _index, (script, problems, notes, outline, script_labels, _junk) = min(
-                    enumerate(others),
+                    enumerate(spoken),
                     key=lambda pair: (*rank(pair[1]), pair[0]),
                 )
                 reasons = problems + [note for note in notes if note not in problems]
             else:
-                script = _strip_analysis_draft(script)
-                if not script.strip():
-                    raise ValueError('unusable narration')
-                if '还是提纲分析，不是口播' not in reasons:
-                    reasons.append('还是提纲分析，不是口播')
+                raise ValueError('unusable narration')
         if _is_subtitle_dump(script) or subtitle_overlap(script, source_text) > 0.90:
             raise ValueError('unusable narration')
         if _roleplay_score(script) >= 2 and '还是第一人称在演角色' not in reasons:
@@ -2042,6 +2130,19 @@ def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan
     """Clean old junk out of a saved plan. A manual edit is left as the user saved it."""
     if (plan.message or '') == '解说已更新':
         return plan, False
+    blob = '\n'.join([plan.script, *(segment.text for segment in plan.segments)])
+    if _is_analysis_draft(blob):
+        blank = [
+            segment.model_copy(update={'text': '', 'audio_rel': '', 'audio_duration': 0})
+            for segment in plan.segments
+        ]
+        cleared = plan.model_copy(update={
+            'segments': blank,
+            'script': '',
+            'quality_warning': True,
+            'message': '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。',
+        })
+        return _with_preview_timeline(cleared, None), True
     changed = False
     cleaned_segments: list[tuple[NarrationSegment, str]] = []
     for segment in plan.segments:
@@ -2127,8 +2228,36 @@ def get_narration(project_id: str) -> dict[str, Any]:
     return public_narration(_scrub_loaded(project_id, plan).model_dump())
 
 
+def _restore_previous_narration(request: dict, script: str, segments: list) -> NarrationPlan | None:
+    """The last usable narration, when this generation produced only analysis."""
+    if not (script or '').strip() or not segments or _is_analysis_draft(script):
+        return None
+    try:
+        plan = NarrationPlan.model_validate({
+            'status': 'completed',
+            'script': script,
+            'segments': segments,
+            'quality_warning': True,
+            'plan_source': 'llm',
+            'style': request.get('style') or 'compact_recap',
+            'style_prompt': request.get('style_prompt') or '',
+            'target_duration': int(request.get('target_duration') or 90),
+            'order': request.get('order') or 'chronological',
+            'voice': request.get('voice') or DEFAULT_VOICE,
+            'speed': float(request.get('speed') or 1),
+            'message': '这一次写成了提纲分析，不是口播，已保留上一次的解说。',
+        })
+    except ValidationError:
+        return None
+    return plan
+
+
 def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
     from backend.services.studio import store
+    stored_state = store.read(project_id)
+    raw_narration = stored_state.get('narration') if isinstance(stored_state.get('narration'), dict) else {}
+    kept_script = raw_narration.get('_kept_script') or ''
+    kept_segments = raw_narration.get('_kept_segments') if isinstance(raw_narration.get('_kept_segments'), list) else []
     try:
         story = _story(project_id)
         entries = load_entries(project_id)
@@ -2148,6 +2277,12 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
             logger.info('narration plan retry after empty fallback')
             plan = build_narration_plan(story, entries, **kwargs)
         if plan.plan_source == 'fallback' or not (plan.script or '').strip():
+            restored = _restore_previous_narration(request, kept_script, kept_segments)
+            if restored is not None:
+                restored.run_id = run_id
+                restored.updated_at = store.now()
+                _save(project_id, restored, run_id=run_id)
+                return
             notice = plan.message or '解说模型没有写成可用的口播。请再生成一次。'
             failed = NarrationPlan(status='failed', run_id=run_id, error=notice[:300], message=notice[:300])
             failed.updated_at = store.now()
@@ -2197,6 +2332,11 @@ def start_narration(project_id: str, request: NarrationRequest) -> dict[str, Any
             fresh['blur_source'] = 'detected'
             fresh['blur_applied_top'] = current.get('blur_applied_top') or 0
             fresh['blur_applied_height'] = current.get('blur_applied_height') or 0
+        previous_script = current.get('script') or ''
+        previous_segments = current.get('segments') if isinstance(current.get('segments'), list) else []
+        if previous_script.strip() and previous_segments and not _is_analysis_draft(previous_script):
+            fresh['_kept_script'] = previous_script
+            fresh['_kept_segments'] = previous_segments
         data['narration'] = {**fresh, 'instance': store.INSTANCE, 'updated_at': store.now()}
         return data['narration']
 

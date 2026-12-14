@@ -231,11 +231,11 @@ _LATIN_RE = re.compile(r"[A-Za-z]")
 def to_simplified_zh(text: str) -> str:
     """Zero-dependency Traditional->Simplified Chinese character folding.
 
-    乾隆 stays. 乾 otherwise folds to 干, which is what the character map says.
+    乾隆 and 乾坤 stay. 乾脆 and 乾净 still fold to 干脆 and 干净.
     """
     if not text:
         return ""
-    protected = text.replace('乾隆', '\ue000隆')
+    protected = text.replace('乾隆', '\ue000隆').replace('乾坤', '\ue000坤')
     converted = protected.translate(_TRAD_TO_SIMP_TABLE)
     return converted.replace('\ue000', '乾')
 
