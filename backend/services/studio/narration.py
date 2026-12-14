@@ -1071,6 +1071,39 @@ def _strip_asterisks(line: str) -> str:
     return re.sub(r'[*＊]{1,2}([^*＊\n]{1,120})[*＊]{1,2}', repl, line)
 
 
+_SHORT_DIALOGUE = frozenset({
+    '行', '好', '嗯', '对', '是', '不', '不了', '什么', '谁', '哪', '怎么', '为什么',
+})
+
+
+def _is_broken_fragment(line: str) -> bool:
+    """我心打个…… is cut off. 什么？ and 行。 are dialogue and stay."""
+    raw = (line or '').strip()
+    if not re.search(r'(……|\.{3}|…)\s*$', raw):
+        return False
+    body = re.sub(r'[“”"「」『』]', '', re.sub(r'(……|\.{3}|…)+\s*$', '', raw)).strip('，,、 ')
+    if not body or re.search(r'[。！？!?]', body) or body in _SHORT_DIALOGUE:
+        return False
+    return spoken_len(body) <= 6
+
+
+def _drop_speech_lead_in(line: str) -> str:
+    """你慌乱中说 / …硬着头皮说 only introduces the next line. Keep that speech."""
+    raw = (line or '').strip()
+    if not raw:
+        return raw
+    paired = re.match(
+        r'^(?P<lead>.*(?:硬着头皮说|慌乱中说|慌乱地说))\s*[:：]\s*(?P<speech>\S.+)$',
+        raw,
+    )
+    if paired:
+        return paired.group('speech').strip()
+    bare = raw.strip('。！？!?')
+    if re.search(r'(硬着头皮说|慌乱中说|慌乱地说)$', bare):
+        return ''
+    return raw
+
+
 def _strip_stage_directions(text: str, *, unwrap_quotes: bool = False) -> str:
     """Drop role-play stage directions so they are never shown or spoken."""
     def paren(match: re.Match) -> str:
@@ -1093,6 +1126,9 @@ def _strip_stage_directions(text: str, *, unwrap_quotes: bool = False) -> str:
         stripped = re.sub(r'（([^）\n]{0,40})）', paren, stripped)
         stripped = re.sub(r'\(([^)\n]{0,40})\)', paren, stripped)
         stripped = _strip_leading_directions(stripped)
+        stripped = _drop_speech_lead_in(stripped)
+        if _is_broken_fragment(stripped):
+            continue
         if spoken_len(stripped) == 1 or _is_tone_line(stripped):
             continue
         if _is_bare_action_line(stripped) or _is_speech_manner_line(stripped) or _is_action_beat_line(stripped):
@@ -1112,12 +1148,43 @@ def _strip_leading_directions(line: str) -> str:
         line = line[match.end():]
 
 
+_PERFORMANCE_CUES = (
+    '低头', '抬头', '低着头', '声音有些', '声音微弱', '声音颤抖', '颤抖',
+    '神情', '眼泪', '眼眶', '咬着嘴唇', '转过身', '心中', '被推开', '走进来',
+    '酸楚', '连忙回应', '皱眉', '哽咽',
+)
+
+
+def _is_apposition_parenthetical(inner: str) -> bool:
+    """（她的女儿） and （她的母亲） name someone. They are not a stage note."""
+    text = (inner or '').strip().strip('。！？!?')
+    if not text or spoken_len(text) > 8 or re.search(r'[，,]', text):
+        return False
+    if re.search(r'(说|离开|回来|走|知道|看|叹|转|笑|头|声|泪|门|心)', text):
+        return False
+    return '的' in text
+
+
+def _is_performance_note(text: str) -> bool:
+    """An action, gesture, expression, tone or scene note, not a reported event."""
+    raw = (text or '').strip()
+    if not raw:
+        return False
+    if any(cue in raw for cue in _PERFORMANCE_CUES):
+        return True
+    if re.match(r'^(突然|这时)', raw) and re.search(r'(门|走|进|神情|站|坐)', raw):
+        return True
+    return False
+
+
 def _is_stage_parenthetical(inner: str) -> bool:
     """An action, gesture, tone or camera note. A story fact inside parentheses stays."""
     text = (inner or '').strip().strip('。！？!?')
     if not text:
         return True
-    if re.match(r'^(她|他)', text) and not any(word in text for word in ('镜头', '画外', '眼神', '语气')):
+    if _is_apposition_parenthetical(text):
+        return False
+    if re.match(r'^(她|他|那年|一日|有一天)', text) and not any(word in text for word in ('镜头', '画外', '眼神', '语气')):
         return False
     if any(word in text for word in ('镜头', '画外', '眼神', '语气')):
         return True
@@ -1125,13 +1192,13 @@ def _is_stage_parenthetical(inner: str) -> bool:
         return True
     if _is_short_paren_direction(text):
         return True
-    return False
+    return _is_performance_note(text)
 
 
 def _is_story_parenthetical(inner: str) -> bool:
     """（她说她不会回来了。） is narration. （她的女儿） and （2025年） stay marked."""
     text = (inner or '').strip().strip('。！？!?')
-    if not text or _is_stage_parenthetical(text):
+    if not text or _is_apposition_parenthetical(text) or _is_stage_parenthetical(text):
         return False
     if spoken_len(text) <= 8 and '的' in text and not re.search(r'(说|离开|回来|走了|知道)', text):
         return False
@@ -1564,34 +1631,75 @@ def _is_character_aside(line: str) -> bool:
     return False
 
 
-def _is_model_reply_line(line: str) -> bool:
-    """The model talking to the user about the material or the writing."""
+def _is_character_dialogue_line(line: str) -> bool:
+    """她看着他，说：你提到的那个人是谁？ is the character, not the model."""
     raw = (line or '').strip()
-    if not raw or _is_character_aside(raw):
-        return False
-    if re.match(r'^(她|他)', raw) and not any(marker in raw for marker in _MODEL_CHAT_MARKERS):
-        return False
-    if any(marker in raw for marker in _MODEL_CHAT_MARKERS):
+    if re.match(r'^(她|他)', raw):
         return True
+    if re.search(r'(她|他).{0,16}[说问道]', raw) and any(marker in raw for marker in ('你提到的', '您提到的', '聊聊')):
+        return True
+    if '那个人是谁' in raw:
+        return True
+    return False
+
+
+def _line_tells_story_after_address(line: str) -> bool:
+    """从你现在的角度来看，我是一位慈爱的奶奶。 The address only opens the story."""
+    raw = (line or '').strip()
+    if not raw or _is_character_aside(raw) or _is_character_dialogue_line(raw):
+        return False
+    if raw.endswith(('？', '?')):
+        return False
+    for marker in _MODEL_CHAT_MARKERS:
+        if marker not in raw:
+            continue
+        rest = raw.split(marker, 1)[1].lstrip('，,：: ')
+        if spoken_len(rest) >= 8 and re.search(r'(是|我|她|他|女儿|母亲|奶奶|长辈|父亲)', rest):
+            return True
+    return False
+
+
+def _is_pure_model_chat_line(line: str) -> bool:
+    """A line that only addresses the user. Story after the phrase stays."""
+    raw = (line or '').strip()
+    if not raw or _is_character_aside(raw) or _is_character_dialogue_line(raw) or _line_tells_story_after_address(raw):
+        return False
     if '我们可以一起聊聊' in raw or '我很期待听到你的想法' in raw or '我很期待听到您的想法' in raw:
         return True
     if '如果需要继续扩展' in raw or '需要我继续写下去' in raw:
         return True
     if '如果你愿意' in raw and '聊聊' in raw:
         return True
-    return False
+    return any(marker in raw for marker in _MODEL_CHAT_MARKERS)
+
+
+def _is_model_reply_line(line: str) -> bool:
+    """The model talking to the user, when the rest of the line is not the story."""
+    return _is_pure_model_chat_line(line)
+
+
+def _drop_pure_model_chat(text: str) -> str:
+    """Remove a model-to-user line wherever it sits. A story sentence stays."""
+    kept = [line for line in _content_lines(text) if not _is_pure_model_chat_line(line)]
+    return '\n'.join(kept)
 
 
 def _is_model_chat_draft(text: str) -> bool:
-    """The draft is the model replying to the user, not one quoted line inside a story."""
+    """The draft is the model replying, not a narration that merely uses one of the phrases."""
     lines = _content_lines(text)
-    replies = [line for line in lines if _is_model_reply_line(line)]
-    if not replies:
+    if not lines:
         return False
-    story = sum(1 for line in lines if re.match(r'^(她|他)', line.strip()))
-    if story >= 2 and len(replies) == 1 and replies[0] not in (lines[0], lines[-1]):
-        return False
-    return True
+    pure = [line for line in lines if _is_pure_model_chat_line(line)]
+    story_address = [line for line in lines if _line_tells_story_after_address(line)]
+    other = [line for line in lines if line not in pure and line not in story_address]
+    if pure and len(other) + len(story_address) <= 1 and len(pure) >= len(other):
+        return True
+    # A short reply that describes the character to the user. A long narration is not one.
+    if story_address and len(lines) <= 4 and len(other) <= 2:
+        narrated = sum(1 for line in other if re.match(r'^(她|他)', line.strip()))
+        if narrated < 2:
+            return True
+    return False
 
 
 def _starts_with_analysis(text: str) -> bool:
@@ -1811,7 +1919,7 @@ def _prepare_draft(
     spoken, script_labels = _strip_speaker_labels(clipped, names, source)
     if script_labels:
         clipped = spoken
-    stripped = _strip_stage_directions(clipped, unwrap_quotes=True)
+    stripped = _drop_pure_model_chat(_strip_stage_directions(clipped, unwrap_quotes=True))
     if _compact(stripped) != _compact(clipped):
         notes.append('已去掉动作提示')
         clipped = stripped
@@ -2220,7 +2328,7 @@ def _scrub_segment_text(text: str, *, simplified: bool) -> str:
     from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
     cleaned = to_simplified_zh(text) if simplified else (text or '')
     cleaned = _strip_structural_lines(cleaned)
-    cleaned = _strip_stage_directions(cleaned, unwrap_quotes=True)
+    cleaned = _drop_pure_model_chat(_strip_stage_directions(cleaned, unwrap_quotes=True))
     lines: list[str] = []
     for line in cleaned.splitlines():
         line = _strip_speech_manner_colon(line.strip())
@@ -2268,12 +2376,14 @@ def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan
             end -= 1
             changed = True
     blob = '\n'.join(text for _segment, text in cleaned_segments if text.strip())
-    analysis = _plan_is_analysis(blob) or _is_model_chat_draft(blob)
-    mixed = _plan_is_analysis(blob) and any(_segment_mixes_analysis(text) for _segment, text in cleaned_segments)
+    analysis = _plan_is_analysis(blob)
+    mixed = analysis and any(_segment_mixes_analysis(text) for _segment, text in cleaned_segments)
     spoken_left = any(
         text.strip() and not _segment_is_wholly_analysis(text)
         for _segment, text in cleaned_segments
     )
+    # Fail only when the saved plan is analysis or model chat overall.
+    # Two story lines that merely open with 从你现在的角度来看 stay.
     if _is_model_chat_draft(blob) or (analysis and (mixed or not spoken_left)):
         notice = '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。'
         failed = plan.model_copy(update={

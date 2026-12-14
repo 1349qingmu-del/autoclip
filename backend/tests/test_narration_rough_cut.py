@@ -1790,6 +1790,105 @@ def test_analysis_shape_parentheses_quotes_and_qian():
     )
     failed_mix, mix_changed = _scrub_plan(mixed, simplified=False)
     assert mix_changed and failed_mix.status == 'failed' and failed_mix.script == ''
+    stage = '\n'.join([
+        '（低头，声音有些颤抖）',
+        '我心打个……',
+        '什么？',
+        '（你看着小院，心中一阵酸楚）她低下了头。',
+        '（突然，房间的门被推开，季老爷子走进来，神情严肃）',
+        '老爷子来了。',
+        '（小院低着头，声音微弱）',
+        '行。',
+        '（小院咬着嘴唇，眼泪在眼眶里打转）',
+        '（你心中一紧，连忙回应）',
+        '我在。',
+        '（老爷子转过身，看着你）',
+        '你过来。',
+        '你心中一阵发虚，但还是硬着头皮说',
+        '我是来道歉的。',
+        '你慌乱中说',
+        '不是这样的。',
+        '小院轻声说',
+        '我心打个……',
+    ])
+    spoken = _prepare_draft(stage, 800)[0]
+    assert '什么？' in spoken and '行。' in spoken and '我在。' in spoken
+    assert '她低下了头' in spoken and '老爷子来了' in spoken and '你过来' in spoken
+    assert '我是来道歉的' in spoken and '不是这样的' in spoken and '小院轻声说' in spoken
+    assert '我心打个' not in spoken and '硬着头皮' not in spoken and '慌乱' not in spoken
+    assert '低头' not in spoken and '酸楚' not in spoken and '推开' not in spoken
+    assert '低着头' not in spoken and '眼泪' not in spoken and '连忙回应' not in spoken and '转过身' not in spoken
+    assert _prepare_draft('阿妍（她的母亲）没有说话。', 800)[0] == '阿妍（她的母亲）没有说话。'
+    saved_stage = NarrationPlan(
+        status='completed',
+        script='（低头，声音有些颤抖）\n什么？',
+        message='解说方案已生成',
+        segments=[NarrationSegment(
+            id='n1', beat_id='r0', audio_mode='narration',
+            text='（低头，声音有些颤抖）\n我心打个……\n什么？\n你慌乱中说\n我是来道歉的。',
+            start=0, end=4, play_start=0, play_end=4,
+        )],
+    )
+    cleaned_stage, stage_changed = _scrub_plan(saved_stage, simplified=False)
+    assert stage_changed and cleaned_stage.status == 'completed'
+    stage_text = cleaned_stage.segments[0].text
+    assert stage_text == '什么？\n我是来道歉的。'
+    profile_lines = [
+        '我是季税央威大的母亲，季家的太奶奶。',
+        '这些年家里的事，我都看在眼里。',
+        '阿妍把孩子带在身边。',
+        '从你现在的角度来看，我是一个经历过风雨、见过世面的长辈，但也是一位慈爱的奶奶。',
+        '季家的规矩是她教的。',
+        '小院在院子里长大。',
+        '她没有再问第二遍。',
+        '你提到的“抖抖”是我孙女阿妍的女儿，她小小年纪就失去了母亲，由阿妍一手带大。',
+        '冬天的时候，雪盖住了门槛。',
+        '她把信收好了。',
+        '如果你愿意，我们可以一起聊聊。',
+        '她转身走了。',
+    ]
+    profile = NarrationPlan(
+        status='completed',
+        script='\n'.join(profile_lines),
+        message='解说方案已生成',
+        segments=[
+            NarrationSegment(
+                id=f'n{index}', beat_id=f'r{index}', audio_mode='narration', text=line,
+                start=index, end=index + 1, play_start=index, play_end=index + 1,
+            )
+            for index, line in enumerate(profile_lines, start=1)
+        ],
+    )
+    kept_profile, profile_changed = _scrub_plan(profile, simplified=False)
+    assert profile_changed
+    assert kept_profile.status == 'completed'
+    profile_text = '\n'.join(segment.text for segment in kept_profile.segments)
+    assert '慈爱的奶奶' in profile_text and '抖抖' in profile_text
+    assert '她把信收好了' in profile_text and '她转身走了' in profile_text
+    assert '我们可以一起聊聊' not in profile_text
+    assert len(kept_profile.segments) == 11
+    probe_lines = [
+        '她看着他，说：你提到的那个人是谁？',
+        '她把信收好了。',
+        '她转身走了。',
+    ]
+    probe = NarrationPlan(
+        status='completed',
+        script='\n'.join(probe_lines),
+        message='解说方案已生成',
+        segments=[
+            NarrationSegment(
+                id=f'n{index}', beat_id=f'r{index}', audio_mode='narration', text=line,
+                start=index, end=index + 1, play_start=index, play_end=index + 1,
+            )
+            for index, line in enumerate(probe_lines, start=1)
+        ],
+    )
+    kept_probe, _probe_changed = _scrub_plan(probe, simplified=False)
+    assert kept_probe.status == 'completed'
+    assert len(kept_probe.segments) == 3
+    assert '你提到的那个人是谁' in '\n'.join(segment.text for segment in kept_probe.segments)
+    assert '聊聊' in _prepare_draft('她看着他，说：如果你愿意，我们可以一起聊聊。', 800)[0]
 
 
 def test_request_rejects_unknown_fields():
