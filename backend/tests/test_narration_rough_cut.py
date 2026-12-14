@@ -1041,8 +1041,51 @@ def test_chat_wrapping_openers_and_numbers_stay_in_the_narration():
         assert line in kept_text
     assert _prepare_draft('#1 她回来了。', 800)[0] == '她回来了。'
     assert _prepare_draft('小院：我回来了。', 800, {'小院'})[0] == '我回来了。'
-    one_label = _prepare_draft('小院：我回来了。', 800)[0]
-    assert one_label == '小院：我回来了。'
+    assert _prepare_draft('小院：我知道了。', 800)[0] == '我知道了。'
+    assert _prepare_draft('我：你好。', 800)[0] == '你好。'
+    assert _prepare_draft('以下是她最后的选择。\n她离开了家。', 800)[0].startswith('以下是她最后的选择。')
+    assert '以上就是全部的真相。' in _prepare_draft('故事要从这里说起。\n以上就是全部的真相。', 800)[0]
+    assert '需要我帮忙吗？她问。' in _prepare_draft('没人知道真相。\n需要我帮忙吗？她问。', 800)[0]
+    assert _prepare_draft('她沉默了', 800)[0] == '她沉默了'
+    assert _prepare_draft('她低头不语', 800)[0] == '她低头不语'
+    assert _prepare_draft('（感激地）谢谢您，太奶奶。', 800)[0] == '谢谢您，太奶奶。'
+    plain, plain_notes, *_rest = _prepare_draft('她离开了家。他留在原地。', 800)
+    assert '她离开了家' in plain and '他留在原地' in plain
+    assert not any('有重复' in note for note in plain_notes)
+    repeated, repeat_notes, *_rest = _prepare_draft(
+        '这个孩子将来定是有大出息的。她夸他将来定是有大出息的。将来定是有大出息的。',
+        800,
+    )
+    assert repeated.count('将来定是有大出息的') == 1
+    assert any('有重复' in note for note in repeat_notes)
+    entries = [
+        {'start': 0, 'end': 4, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 30, 'text': '密码是她自己设计的'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=30, start_row=1, end_row=1, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=30)
+    commentary = (
+        '嗯？\n怎么突然来了这么多对话？\n'
+        '看来是有人在演戏或者是在进行某种角色扮演呢。\n'
+        '这些对话中还提到了密码是她自己设计的。\n'
+        '总的来说，这些对话似乎是在讲述后面的事。\n'
+    )
+    prose = '她被人砸晕后醒了过来，后来发现密码是她自己设计的。她把这件事讲完了。'
+
+    def prefer_story(prompt: str) -> str:
+        if '直接输出正文' in prompt:
+            return commentary
+        return prose
+
+    picked = build_narration_plan(story, entries, llm=prefer_story, target_duration=20, language='zh')
+    assert '砸晕' in picked.script
+    assert '角色扮演' not in picked.script
+    only = build_narration_plan(story, entries, llm=lambda _prompt: commentary, target_duration=20, language='zh')
+    assert '这些对话' in only.script and '怎么突然来了这么多对话' in only.script
+    assert '还是在评论稿子' in only.message
 
 
 def test_request_rejects_unknown_fields():
