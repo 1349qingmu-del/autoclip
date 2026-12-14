@@ -91,6 +91,13 @@ def _two_line_frame() -> Image.Image:
     return image
 
 
+def _strike(image: Image.Image, y0: int, y1: int) -> None:
+    pixels = image.load()
+    for y in range(y0, y1):
+        for x in range(24, 156):
+            pixels[x, y] = 248 if (x // 3) % 2 == 0 else 8
+
+
 def test_two_subtitle_lines_merge_into_one_padded_band():
     frames = []
     for seed in range(4):
@@ -108,8 +115,33 @@ def test_two_subtitle_lines_merge_into_one_padded_band():
     assert top <= 210
     assert bottom >= 248
     assert found.height <= 0.28
-    # Half a line of padding, not a single tight row.
+    # Padding past the ink, not a single tight row.
     assert bottom - top >= (248 - 210) + 8
+
+
+def test_second_line_in_only_some_frames_is_still_covered():
+    frames = []
+    for index in range(5):
+        image = Image.new('L', (180, 320), 22)
+        pixels = image.load()
+        for y in range(320):
+            for x in range(180):
+                pixels[x, y] = 16 + ((x + y + index) % 7)
+        _strike(image, 210, 222)
+        if index < 2:
+            _strike(image, 234, 246)
+        frames.append(image)
+    found = detect_subtitle_band(frames)
+    assert found is not None
+    top = found.top * 320
+    bottom = (found.top + found.height) * 320
+    assert top <= 210
+    assert bottom >= 246
+    assert found.height <= 0.28
+    single = detect_subtitle_band(frames[2:])
+    assert single is not None
+    assert single.height < 0.24
+    assert single.height < found.height
 
 
 def test_rendered_frame_blurs_both_subtitle_lines(tmp_path):

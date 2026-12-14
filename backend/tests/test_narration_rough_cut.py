@@ -813,13 +813,13 @@ def test_stage_directions_near_duplicates_and_roleplay_stay_out_of_the_script():
         '【镜头推近】'
         '密码是她自己设计的。'
     )
-    cleaned, notes = _prepare_draft(raw, 800)
+    cleaned, notes, _outline = _prepare_draft(raw, 800)
     assert '*' not in cleaned and '＊' not in cleaned
     assert '轻轻拍' not in cleaned and '镜头推近' not in cleaned and '轻轻叹' not in cleaned
     assert '砸晕' in cleaned and '密码是她自己设计的' in cleaned
     assert any('动作' in note for note in notes)
     near = '你要是想吃鱼，我这就给你挑挑刺，不许哭鼻子啊。你要是想吃鱼，我这就给你挑挑刺，不许哭鼻子。'
-    deduped, _notes = _prepare_draft(near, 800)
+    deduped, _notes, _outline = _prepare_draft(near, 800)
     assert deduped.count('挑挑刺') == 1
     long = '开头这一句必须留下。中间这句也可以留着。最后这一句就从结尾丢掉。'
     trimmed = _trim_to_high(long, spoken_len('开头这一句必须留下。') + 4)
@@ -864,6 +864,62 @@ def test_stage_directions_near_duplicates_and_roleplay_stay_out_of_the_script():
     assert '我这当太奶奶的' not in plan.script and '老娘' not in plan.script
     assert '*' not in plan.script and '轻轻拍' not in plan.script
     assert calls['n'] <= 6
+
+
+def test_markdown_outline_loses_to_prose_and_is_not_spoken():
+    from backend.services.studio.narration import _prepare_draft
+    outline = (
+        '### 📌 三、核心矛盾与情感冲突\n'
+        '1.\n'
+        '- 季老爷对“小院”寄予厚望，希望他能成为家族的栋梁。\n'
+        '- 阿妍作为母亲，因此陷入矛盾，角色更加复杂。\n'
+        '（1） 这可能导致两个人的关系更紧张。\n'
+    )
+    cleaned, notes, score = _prepare_draft(outline, 800)
+    assert score >= 4
+    assert '#' not in cleaned and '📌' not in cleaned
+    assert '核心矛盾' not in cleaned
+    assert not cleaned.lstrip().startswith('-')
+    assert '1.' not in cleaned.split()
+    assert '季老爷' in cleaned and '阿妍' in cleaned
+    assert any('提纲' in note for note in notes)
+
+    entries = [
+        {'start': 0, 'end': 3, 'text': '甲乙丙丁戊己庚辛'},
+        {'start': 20, 'end': 28, 'text': '密码是她自己设计的'},
+    ]
+    beats = [StoryBeat(
+        id='b1', act='act2', role='climax', summary='密码', key_quote='密码',
+        start=20, end=28, start_row=1, end_row=1, importance=0.8,
+    )]
+    story = StoryMap(logline='后来才对上密码。', beats=beats, duration_sec=28)
+    prose = (
+        '她被人砸晕后醒了过来，醒来才去核对那组密码。'
+        '核对到一半，她发现密码是她自己设计的。'
+        '她把这件事按顺序讲完，没有跳过密码是怎么来的。'
+    )
+
+    def llm(prompt: str) -> str:
+        if '直接输出正文' in prompt:
+            return prose
+        return outline
+
+    plan = build_narration_plan(story, entries, llm=llm, target_duration=20, language='zh')
+    assert plan.plan_source == 'llm'
+    assert '砸晕' in plan.script
+    assert '#' not in plan.script and '核心矛盾' not in plan.script
+    assert all('#' not in segment.text and '📌' not in segment.text and not segment.text.startswith('-') for segment in plan.segments)
+
+    only = build_narration_plan(story, entries, llm=lambda _prompt: outline, target_duration=20, language='zh')
+    assert only.plan_source == 'llm'
+    assert only.quality_warning is True
+    assert '提纲' in only.message
+    assert '#' not in only.script
+    assert all('#' not in segment.text and not segment.text.startswith(('-', '*', '•')) for segment in only.segments)
+
+    empty = build_narration_plan(story, entries, llm=lambda _prompt: '### 📌\n1.\n- \n', target_duration=20, language='zh')
+    assert empty.plan_source == 'fallback'
+    assert '不是成品解说' in empty.message
 
 
 def test_request_rejects_unknown_fields():
