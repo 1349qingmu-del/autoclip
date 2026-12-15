@@ -1915,6 +1915,109 @@ def test_analysis_shape_parentheses_quotes_and_qian():
     assert '聊聊' in _prepare_draft('她看着他，说：如果你愿意，我们可以一起聊聊。', 800)[0]
 
 
+_MODEL_CHAT = '\n'.join([
+    '看起来你提供了一段非常长的对话内容，似乎是来自某个剧本、小说、影视对白或者类似的文本。',
+    '这段内容似乎包含了许多角色之间的互动，涉及家庭关系、情感纠葛、教育、职业发展等主题。',
+    '如果你希望我帮你整理这段内容、分析角色关系、提炼剧情，或者将其转化为某种形式如剧本、小说章节等，请告诉我你的具体需求。',
+    '我将根据你的指示进行处理。',
+    '如果你只是想让我“读”这段内容，那我也可以简单地帮你通读一遍，或者指出其中的某些关键点。',
+    '请说明你的意图，我会更好地协助你！',
+])
+
+
+def _chat_plan():
+    from backend.services.studio.narration import NarrationPlan, NarrationSegment
+    lines = _MODEL_CHAT.splitlines()
+    return NarrationPlan(
+        status='completed',
+        script=_MODEL_CHAT,
+        message='解说方案已生成',
+        segments=[
+            NarrationSegment(
+                id=f'n{index}', beat_id=f'r{index}', audio_mode='narration', text=line,
+                start=index, end=index + 1, play_start=index, play_end=index + 1,
+            )
+            for index, line in enumerate(lines, start=1)
+        ],
+    )
+
+
+def test_model_chat_reply_is_rejected_at_generation_open_and_render(monkeypatch):
+    from backend.services.studio import narration as narration_mod
+    from backend.services.studio.narration import (
+        _prepare_draft, _reply_rejected, _rewrite_prompt, _scrub_plan, _write_prompt,
+    )
+    assert _reply_rejected(_MODEL_CHAT) is True
+    plan = build_narration_plan(_story(), _entries(), llm=lambda _prompt: _MODEL_CHAT, target_duration=20)
+    assert plan.plan_source == 'fallback'
+    assert '请再生成一次' in plan.message
+    assert '你提供了' not in (plan.script or '')
+    assert '请说明你的意图' not in (plan.script or '')
+    opened, changed = _scrub_plan(_chat_plan(), simplified=False)
+    assert changed and opened.status == 'failed' and opened.segments == []
+    assert '请再生成一次' in opened.message
+    saved: dict = {}
+    monkeypatch.setattr(narration_mod, '_save', lambda _pid, item, **_k: saved.setdefault('plans', []).append(item))
+    monkeypatch.setattr(narration_mod, '_load_plan', lambda _pid: _chat_plan())
+
+    def explode(*_args, **_kwargs):
+        raise AssertionError('chat was spoken')
+
+    monkeypatch.setattr(narration_mod, '_synthesize_plan', explode)
+    narration_mod.run_synthesize_job('p', 'run')
+    narration_mod.run_render_job('p', 'run')
+    assert saved['plans']
+    assert all(item.status == 'failed' for item in saved['plans'])
+    assert _prepare_draft('她看着他，说：你提到的那个人是谁？', 800)[0] == '她看着他，说：你提到的那个人是谁？'
+    assert _prepare_draft('他说，从你现在的角度来看，她变了。', 800)[0] == '他说，从你现在的角度来看，她变了。'
+    assert '她走了……' in _prepare_draft('她走了……', 800)[0]
+    assert _prepare_draft('从你现在的角度来看，她是个好人。', 800)[0] == '她是个好人。'
+    rewritten = _rewrite_prompt('她走了。', ['不像解说'], '1 | 0.0-1.0 | 她走了。', 40, 80, simplified=False)
+    assert rewritten.index('字幕：') < rewritten.index('上一稿：') < rewritten.rindex('只输出第三人称解说正文')
+    written = _write_prompt('1 | 0.0-1.0 | 她走了。', 'compact_recap', '', 40, 80, simplified=False)
+    assert written.index('字幕：') < written.rindex('只输出第三人称解说正文')
+    assert '直接输出正文' in written
+
+
+def test_ollama_narration_sets_num_ctx_and_other_providers_stay(monkeypatch):
+    import httpx
+    from backend.services.studio import ollama_chat
+    from backend.services.studio.story_map import default_llm
+    prompt = '字幕：\n' + ('她把信收好了。' * 40)
+    tokens = ollama_chat.estimate_prompt_tokens(prompt)
+    seen: dict = {}
+
+    def post(url, json=None, **_kwargs):
+        seen['url'] = url
+        seen['json'] = json
+        request = httpx.Request('POST', url)
+        return httpx.Response(
+            200,
+            json={'message': {'content': '她把信收好了。'}, 'prompt_eval_count': tokens},
+            request=request,
+        )
+
+    monkeypatch.setattr(ollama_chat, 'active_ollama', lambda: ('http://127.0.0.1:11434', 'qwen3:8b'))
+    monkeypatch.setattr(httpx, 'post', post)
+    assert default_llm(prompt, max_tokens=1524) == '她把信收好了。'
+    assert seen['url'] == 'http://127.0.0.1:11434/api/chat'
+    assert seen['json']['options']['num_ctx'] >= tokens + 1524
+    assert seen['json']['options']['num_predict'] == 1524
+    cloud: dict = {}
+
+    class _Manager:
+        def call_with_retry(self, text, **kwargs):
+            cloud['text'] = text
+            cloud['kwargs'] = kwargs
+            return 'cloud-ok'
+
+    monkeypatch.setattr(ollama_chat, 'active_ollama', lambda: None)
+    monkeypatch.setattr('backend.core.llm_manager.get_llm_manager', lambda: _Manager())
+    assert default_llm('hello', max_tokens=16) == 'cloud-ok'
+    assert cloud['kwargs']['max_tokens'] == 16
+    assert cloud['text'] == 'hello'
+
+
 def test_request_rejects_unknown_fields():
     with pytest.raises(Exception):
         NarrationRequest(style='compact_recap', target_duration=60, order='chronological', voice='zh-CN-YunxiNeural', speed=1, extra=True)

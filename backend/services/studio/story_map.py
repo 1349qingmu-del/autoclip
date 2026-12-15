@@ -86,6 +86,10 @@ class StoryMap(BaseModel):
 
 
 def default_llm(prompt: str, **kwargs) -> str:
+    from backend.services.studio.ollama_chat import ollama_chat_if_local
+    native = ollama_chat_if_local(prompt, **kwargs)
+    if native is not None:
+        return native
     from backend.core.llm_manager import get_llm_manager
     return get_llm_manager().call_with_retry(prompt, **kwargs)
 

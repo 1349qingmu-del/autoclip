@@ -236,14 +236,109 @@ def _subtitle_block(rows) -> str:
     return '\n'.join(lines)
 
 
+def _merge_cue_rows(rows, width: int = 80):
+    """Join neighboring short cues so a long transcript can fit the model context."""
+    from types import SimpleNamespace
+    merged = []
+    bucket: list = []
+    size = 0
+    for row in rows:
+        text = str(getattr(row, 'text', '') or '').strip()
+        if not text:
+            continue
+        if bucket and size + len(text) > width:
+            merged.append(_joined_cue(bucket))
+            bucket = []
+            size = 0
+        bucket.append(row)
+        size += len(text)
+    if bucket:
+        merged.append(_joined_cue(bucket))
+    return merged or [SimpleNamespace(start=0, end=0, text='')]
+
+
+def _joined_cue(bucket: list):
+    from types import SimpleNamespace
+    text = ' '.join(str(getattr(row, 'text', '') or '').strip() for row in bucket if str(getattr(row, 'text', '') or '').strip())
+    return SimpleNamespace(start=float(bucket[0].start), end=float(bucket[-1].end), text=text[:240])
+
+
+def _chunk_summary_rows(rows, parts: int):
+    from types import SimpleNamespace
+    usable = [row for row in rows if str(getattr(row, 'text', '') or '').strip()]
+    if not usable:
+        return []
+    parts = max(1, min(parts, len(usable)))
+    size = max(1, (len(usable) + parts - 1) // parts)
+    out = []
+    for start in range(0, len(usable), size):
+        group = usable[start:start + size]
+        text = ' '.join(str(getattr(row, 'text', '') or '').strip() for row in group)
+        out.append(SimpleNamespace(
+            start=float(group[0].start),
+            end=float(group[-1].end),
+            text=text[:80],
+        ))
+    return out
+
+
+def _subtitle_block_for_prompt(rows, output_cap: int) -> str:
+    """Full cues when they fit. Otherwise merge, then chunk summaries, instead of a truncated prompt."""
+    from backend.services.studio.ollama_chat import active_ollama, estimate_prompt_tokens, model_context_cap
+    block = _subtitle_block(rows)
+    route = active_ollama()
+    if route is None:
+        return block
+    cap = model_context_cap(route[1])
+
+    def fits(text: str) -> bool:
+        tokens = estimate_prompt_tokens(text) + 400
+        return tokens + output_cap + 2048 <= cap
+
+    if fits(block):
+        return block
+    tokens = estimate_prompt_tokens(block)
+    logger.info('narration prompt_tokens=%s num_ctx=%s truncated=%s', tokens, cap, True)
+    merged = _subtitle_block(_merge_cue_rows(rows))
+    if fits(merged):
+        logger.info(
+            'narration prompt_tokens=%s num_ctx=%s truncated=%s',
+            estimate_prompt_tokens(merged), cap, False,
+        )
+        return merged
+    parts = 12
+    condensed = merged
+    while parts <= max(12, len(rows)):
+        condensed = _subtitle_block(_chunk_summary_rows(rows, parts))
+        if fits(condensed) or parts >= len(rows):
+            break
+        parts *= 2
+    logger.info(
+        'narration prompt_tokens=%s num_ctx=%s truncated=%s',
+        estimate_prompt_tokens(condensed), cap, not fits(condensed),
+    )
+    return condensed
+
+
 _EMPTY_TALK = ('似乎', '逐渐意识到', '或许', '改变命运', '出现转机', '十分欣赏', '故意装傻')
 # A previous prompt used this other story as a style sample. qwen3 copied it into the script.
 _LEAKED_EXAMPLE = ('婚礼进行到一半', '戒指当众', '她不是来结婚的', '那笔债是她弟弟')
 
 
+_TASK_TAIL = '只输出第三人称解说正文。不要分析字幕，不要询问用户的需求或意图，不要提供整理、改写或通读服务。'
+
+
+def _with_subtitle_tail(head: str, block: str, *, after: str = '') -> str:
+    """Repeat the task after the subtitles. A rewrite's previous draft sits before that closing line."""
+    body = f'{head.rstrip()}\n\n字幕：\n{block}'
+    if after:
+        body = f'{body}\n\n{after.rstrip()}'
+    return f'{body}\n\n{_TASK_TAIL}'
+
+
 def _write_prompt(block: str, style: str, style_prompt: str, low: int, high: int, *, simplified: bool) -> str:
     script = '全文使用简体中文，不要出现繁体字。\n' if simplified else ''
-    return (
+    head = (
         '你是短视频影视解说博主。根据下面按时间排列的全部字幕，写一篇连贯的剧情解说口播。\n'
         f'风格：{_guide(style, style_prompt)}\n'
         '开头用一句钩子。从第一行字幕讲起，不要跳过开头。交代主人公是谁、发生了什么，再按故事顺序讲清起因、冲突、转折和结果。\n'
@@ -252,58 +347,58 @@ def _write_prompt(block: str, style: str, style_prompt: str, low: int, high: int
         '人名必须和字幕里的一致，不要新造名字，不要编造字幕里没有的情节。\n'
         f'{script}'
         f'大约 {low} 到 {high} 个字。\n'
-        '直接输出正文。不要 JSON，不要标题，不要解释。\n\n'
-        f'字幕：\n{block}'
+        '直接输出正文。不要 JSON，不要标题，不要解释。'
     )
+    return _with_subtitle_tail(head, block)
 
 
 def _expand_prompt(previous: str, block: str, low: int, high: int, *, simplified: bool) -> str:
     script = '用简体中文。' if simplified else ''
-    return (
+    head = (
         f'这篇解说只有 {spoken_len(previous)} 个字。请对照全部字幕扩写成 {low} 到 {high} 个字。\n'
         '补上开头漏掉的具体事件，再讲后面的冲突和结果。每句都要落到字幕里发生的事。\n'
         '不要写似乎、逐渐意识到、或许、改变命运。不要编造字幕里没有的情节。'
-        f'{script}只输出正文。\n\n'
-        f'字幕：\n{block}\n\n上一稿：\n{previous}'
+        f'{script}只输出正文。'
     )
+    return _with_subtitle_tail(head, block, after=f'上一稿：\n{previous}')
 
 
 def _spoken_lines_prompt(block: str, low: int, high: int, *, simplified: bool) -> str:
     """One retry when every draft is an outline or an analysis, not spoken narration."""
     script = '全文使用简体中文。\n' if simplified else ''
-    return (
+    head = (
         '请改成口播解说，一行一句，像在讲故事。不要提纲，不要小标题，不要分析。\n'
         '不要写似乎、可能是、暗示。不要时间码，不要【】，不要说话人名字，不要动作提示。\n'
         '用第三人称讲述字幕里的事。不要照抄字幕，不要编造字幕里没有的情节。\n'
         f'{script}'
-        f'大约 {low} 到 {high} 个字。只输出正文。\n\n'
-        f'字幕：\n{block}'
+        f'大约 {low} 到 {high} 个字。只输出正文。'
     )
+    return _with_subtitle_tail(head, block)
 
 
 def _plain_lines_prompt(block: str, low: int, high: int, *, simplified: bool) -> str:
     """One retry when every draft is wrapped in titles, timestamps or notes."""
     script = '全文使用简体中文。\n' if simplified else ''
-    return (
+    head = (
         '请只写解说口播，一行一句，不要任何格式。\n'
         '不要标题，不要小标题，不要【】，不要时间码，不要说话人名字加冒号，不要润色说明。\n'
         '用第三人称讲述字幕里的事。不要照抄字幕，不要编造字幕里没有的情节。\n'
         f'{script}'
-        f'大约 {low} 到 {high} 个字。只输出正文。\n\n'
-        f'字幕：\n{block}'
+        f'大约 {low} 到 {high} 个字。只输出正文。'
     )
+    return _with_subtitle_tail(head, block)
 
 
 def _rewrite_prompt(previous: str, problems: list[str], block: str, low: int, high: int, *, simplified: bool) -> str:
     script = '全文简体中文。\n' if simplified else ''
     found = '\n'.join(f'- {item}' for item in problems) or '- 不像解说'
-    return (
+    head = (
         '上一稿不能当解说。请改写成解说：第三人称叙述，从故事第一行讲起，把对白改写成讲述，不要照抄字幕。\n'
         f'问题：\n{found}\n'
         f'{script}'
-        f'压到 {low} 到 {high} 个字。人名只使用字幕里出现过的。不要编造字幕里没有的情节。只输出正文。\n\n'
-        f'字幕：\n{block}\n\n上一稿：\n{previous}'
+        f'压到 {low} 到 {high} 个字。人名只使用字幕里出现过的。不要编造字幕里没有的情节。只输出正文。'
     )
+    return _with_subtitle_tail(head, block, after=f'上一稿：\n{previous}')
 
 
 def _fact_prompt(script: str, block: str, low: int, high: int, *, simplified: bool) -> str:
@@ -1569,7 +1664,11 @@ def _is_meta_heading_line(line: str) -> bool:
 def _is_analysis_opener(line: str) -> bool:
     """The model addressing the user about the supplied material, not 您提供的帮助."""
     raw = (line or '').strip()
-    if any(phrase in raw for phrase in ('您提供的这段', '你提供的这段', '以下是对这段内容', '以下是对这段文字')):
+    if any(phrase in raw for phrase in (
+        '您提供的这段', '你提供的这段', '你提供的这段内容',
+        '你提供了一段', '你提供了这段', '看起来你提供了',
+        '以下是对这段内容', '以下是对这段文字',
+    )):
         return True
     return '以下是' in raw and '分析' in raw
 
@@ -1600,7 +1699,12 @@ def _analyses_supplied_text(line: str) -> bool:
 
 def _is_speculative_commentary(line: str) -> bool:
     raw = (line or '').strip()
-    return any(phrase in raw for phrase in ('可能是', '暗示', '似乎涉及'))
+    if any(phrase in raw for phrase in ('可能是', '暗示', '似乎涉及')):
+        return True
+    # 似乎是 / 似乎包含 only count when the line is about the supplied material.
+    if not any(phrase in raw for phrase in ('这段内容', '这段文字', '这段对话', '对话内容')):
+        return False
+    return any(phrase in raw for phrase in ('似乎是', '似乎包含', '看起来像是', '看起来'))
 
 
 def _is_analysis_draft(text: str) -> bool:
@@ -1664,11 +1768,31 @@ def _line_tells_story_after_address(line: str) -> bool:
     return bool(_story_after_address(line))
 
 
+_SERVICE_CHAT = (
+    '看起来你提供了', '你提供了一段', '你提供了这段', '你提供的这段内容',
+    '请告诉我你的具体需求', '请告诉我你的需求', '请告诉我你的意图', '请告诉我你的具体意图',
+    '请说明你的意图', '我会更好地协助', '我将根据你的指示',
+    '如果你希望我帮你', '如果你只是想让我',
+)
+
+
+def _is_service_chat_line(line: str) -> bool:
+    """The model offering to process the user's material. A character's line stays."""
+    raw = (line or '').strip()
+    if not raw or _is_character_aside(raw) or _is_character_dialogue_line(raw):
+        return False
+    if any(phrase in raw for phrase in _SERVICE_CHAT):
+        return True
+    return bool(re.search(r'需要我帮你.+吗', raw))
+
+
 def _is_pure_model_chat_line(line: str) -> bool:
     """A line that only addresses the user. Story after the phrase stays."""
     raw = (line or '').strip()
     if not raw or _is_character_aside(raw) or _is_character_dialogue_line(raw) or _line_tells_story_after_address(raw):
         return False
+    if _is_service_chat_line(raw):
+        return True
     if '我们可以一起聊聊' in raw or '我很期待听到你的想法' in raw or '我很期待听到您的想法' in raw:
         return True
     if '如果需要继续扩展' in raw or '需要我继续写下去' in raw:
@@ -1718,6 +1842,21 @@ def _is_model_chat_draft(text: str) -> bool:
         if narrated < 2:
             return True
     return False
+
+
+def _reply_rejected(text: str) -> bool:
+    """The model offering to help, or opening by discussing the supplied text.
+
+    A story that only shares 似乎 or 可能是 is not rejected. The leading address
+    on a story sentence is stripped later, not by failing the draft.
+    """
+    lines = _content_lines(text or '')
+    if not lines:
+        return False
+    service = [line for line in lines if _is_service_chat_line(line)]
+    if service and (len(service) * 2 >= len(lines) or (len(lines) <= 8 and len(service) >= 2)):
+        return True
+    return any(_is_analysis_opener(line) for line in lines[:3])
 
 
 def _starts_with_analysis(text: str) -> bool:
@@ -2012,7 +2151,7 @@ def build_narration_plan(
     if not doc.rows:
         raise UserFacingError('没有可用字幕，无法生成解说')
     low, high = spoken_bounds(target_duration, speed)
-    block = _subtitle_block(doc.rows)
+    block = _subtitle_block_for_prompt(doc.rows, narration_token_cap(high))
     source_text = '\n'.join(row.text for row in doc.rows)
     caller = llm or default_llm
     plan_source: Literal['llm', 'fallback'] = 'llm'
@@ -2032,7 +2171,12 @@ def build_narration_plan(
     }
 
     def take(raw: str) -> tuple[str, list[str], list[str], int, int, bool]:
+        # Reject the raw reply before cleaning. A chat or analysis draft is never the best.
+        if _reply_rejected(raw):
+            return '', ['没有写成解说'], [], 8, 0, True
         text, notes, outline, script_labels, junk = _prepare_draft(clean(raw), high, character_names, source_text)
+        if _reply_rejected(text):
+            return '', ['没有写成解说'], [], 8, 0, True
         return text, problems_of(text), notes, outline, script_labels, junk
 
     def rank(item: tuple[str, list[str], list[str], int, int, bool]) -> tuple:
@@ -2362,6 +2506,18 @@ def _scrub_plan(plan: NarrationPlan, *, simplified: bool) -> tuple[NarrationPlan
     """Clean old junk out of a saved plan. A manual edit is left as the user saved it."""
     if (plan.message or '') == '解说已更新':
         return plan, False
+    original = plan.script or '\n'.join(segment.text for segment in plan.segments if segment.text.strip())
+    if _reply_rejected(original):
+        notice = '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。'
+        failed = plan.model_copy(update={
+            'status': 'failed',
+            'script': '',
+            'segments': [],
+            'quality_warning': False,
+            'message': notice,
+            'error': notice,
+        })
+        return failed, True
     changed = False
     cleaned_segments: list[tuple[NarrationSegment, str]] = []
     for segment in plan.segments:
@@ -2706,6 +2862,8 @@ def _synthesize_plan(project_id: str, plan: NarrationPlan, run_id: str) -> Narra
 def run_synthesize_job(project_id: str, run_id: str) -> None:
     try:
         plan = _scrub_loaded(project_id, _load_plan(project_id))
+        if plan.status == 'failed':
+            return
         if plan.run_id and plan.run_id != run_id and plan.status == 'synthesizing':
             return
         ready = _synthesize_plan(project_id, plan, run_id)
@@ -2771,6 +2929,8 @@ def run_render_job(project_id: str, run_id: str) -> None:
     from backend.services.studio import jobs, store
     try:
         plan = _scrub_loaded(project_id, _load_plan(project_id))
+        if plan.status == 'failed':
+            return
         if not any(segment.audio_rel for segment in plan.segments):
             plan = _synthesize_plan(project_id, plan, run_id)
         plan.status = 'rendering'
