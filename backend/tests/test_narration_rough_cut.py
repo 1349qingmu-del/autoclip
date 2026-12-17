@@ -431,6 +431,11 @@ def test_story_cut_prepares_subtitles_without_clip_generation(tmp_path, monkeypa
     marked = []
     monkeypatch.setattr('backend.services.studio.jobs.mark_project', lambda *args, **kwargs: marked.append((args, kwargs)))
     monkeypatch.setattr('backend.services.studio.planning.recommend', lambda *args, **kwargs: calls.__setitem__('recommend', calls['recommend'] + 1))
+    submitted = []
+    monkeypatch.setattr(
+        'backend.services.studio.jobs.executor.submit',
+        lambda fn, *args, **kwargs: submitted.append(getattr(fn, '__name__', '')) or None,
+    )
     pipeline._inspect('story1', ImportOptions(story_cut=True, auto_start=False), None, None)
     saved = store.read('story1')
     assert calls['transcribe'] == 1
@@ -442,6 +447,8 @@ def test_story_cut_prepares_subtitles_without_clip_generation(tmp_path, monkeypa
     assert saved['generation']['story_cut'] is True
     assert (raw / 'input.srt').is_file()
     assert any(kwargs.get('import_staging') is False for _args, kwargs in marked)
+    assert submitted == ['run_story_map_job']
+    assert saved['story_map']['status'] == 'running'
 
     calls['transcribe'] = 0
     pipeline._prepare_story_subtitles('story1')
@@ -691,6 +698,121 @@ def test_empty_fallback_is_retried_inside_the_job(tmp_path, monkeypatch):
     assert '她上次把故事讲完了' in kept['script']
     assert kept['quality_warning'] is True
     assert '提纲分析' in kept['message']
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError('model down')
+
+    monkeypatch.setattr('backend.services.studio.narration.build_narration_plan', explode)
+    store.directory('retry-error').mkdir(parents=True)
+    store.write('retry-error', {
+        'story_map': story,
+        'narration': {
+            'status': 'running',
+            'run_id': 'run4',
+            '_kept_script': '她上次把故事讲完了。',
+            '_kept_segments': [kept_segment.model_dump()],
+        },
+    })
+    run_narration_job('retry-error', 'run4', request)
+    survived = store.read('retry-error')['narration']
+    assert survived['status'] == 'completed'
+    assert '她上次把故事讲完了' in survived['script']
+    assert '已保留上一次的解说' in survived['message']
+    assert survived['segments']
+
+
+def test_narration_accepts_a_long_selection_and_a_deleted_segment(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import store
+    from backend.services.studio.narration import (
+        NarrationRequest, NarrationSegment, NarrationUpdate, NarrationSegmentUpdate,
+        beats_for_narration, update_narration,
+    )
+    beats = [
+        StoryBeat(id=f'b{index}', role='rising', summary=f'第{index}段', key_quote=f'第{index}句', start=index, end=index + 1, start_row=index, end_row=index, importance=0.4)
+        for index in range(31)
+    ]
+    story = StoryMap(logline='一段长故事。', beats=beats, duration_sec=31)
+    chosen = beats_for_narration(story, 'custom', [beat.id for beat in beats])
+    assert [beat.id for beat in chosen] == [beat.id for beat in beats]
+    NarrationRequest(
+        style='compact_recap', target_duration=90, order='custom',
+        beat_ids=[beat.id for beat in beats], voice='zh-CN-YunxiNeural', speed=1,
+    )
+    segments = [
+        NarrationSegment(id='n1', beat_id='b0', audio_mode='narration', text='第一句。', start=0, end=2, start_row=0, end_row=0),
+        NarrationSegment(id='n2', beat_id='b1', audio_mode='mixed', text='第二句。', start=2, end=4, start_row=1, end_row=1),
+    ]
+    assert beats_for_narration(story, 'chronological', []) == []
+    store.directory('edit-cut').mkdir(parents=True)
+    store.write('edit-cut', {
+        'narration': {
+            'status': 'completed',
+            'script': '第一句。\n第二句。',
+            'segments': [segment.model_dump() for segment in segments],
+            'voice': 'zh-CN-YunxiNeural',
+            'speed': 1,
+        },
+    })
+    from backend.services.studio.narration import public_narration
+    shown = public_narration(store.read('edit-cut')['narration'])
+    assert shown['segments'][1]['audio_mode'] == 'narration'
+    updated = update_narration('edit-cut', NarrationUpdate(segments=[
+        NarrationSegmentUpdate(id='n1', text='第一句。', audio_mode='narration'),
+    ]))
+    assert [segment['id'] for segment in updated['segments']] == ['n1']
+    assert updated['segments'][0]['text'] == '第一句。'
+    with pytest.raises(UserFacingError):
+        update_narration('edit-cut', NarrationUpdate(segments=[
+            NarrationSegmentUpdate(id='n1', text='第一句。', audio_mode='narration'),
+            NarrationSegmentUpdate(id='n9', text='不存在。', audio_mode='narration'),
+        ]))
+
+
+def test_voice_change_keeps_the_script_and_rerender_reuses_one_draft(tmp_path, monkeypatch):
+    monkeypatch.setenv('AUTOCLIP_DATA_DIR', str(tmp_path))
+    from backend.services.studio import store
+    from backend.services.studio.narration import NarrationPlan, NarrationSegment, _apply_voice, _save_picture_draft
+
+    spoken = NarrationSegment(
+        id='n1', beat_id='b0', audio_mode='narration', text='她把故事讲完了。',
+        start=0, end=4, start_row=0, end_row=0,
+        audio_rel='narration/audio/n1.mp3', audio_duration=2,
+    )
+    plan = NarrationPlan(
+        status='ready', script='她把故事讲完了。', segments=[spoken],
+        voice='zh-CN-YunxiNeural', speed=1, video_rel='narration/rough.mp4', title='解说粗剪',
+    )
+    changed = _apply_voice(plan, 'zh-CN-XiaoxiaoNeural', 1.1)
+    assert changed.script == '她把故事讲完了。'
+    assert changed.segments[0].text == '她把故事讲完了。'
+    assert changed.voice == 'zh-CN-XiaoxiaoNeural'
+    assert changed.speed == pytest.approx(1.1)
+    assert changed.segments[0].audio_rel == ''
+    assert changed.video_rel == ''
+    untouched = _apply_voice(plan, 'zh-CN-YunxiNeural', 1)
+    assert untouched.segments[0].audio_rel == 'narration/audio/n1.mp3'
+
+    monkeypatch.setattr('backend.services.studio.intelligence._probe', lambda _video: {'duration': 20})
+    project = 'draft-cut'
+    store.directory(project).mkdir(parents=True)
+    (store.directory(project) / 'raw').mkdir()
+    video = store.directory(project) / 'raw' / 'input.mp4'
+    video.write_bytes(b'video')
+    first = _save_picture_draft(project, plan, video)
+    state = store.read(project)
+    extra = {**state['drafts'][0], 'id': 'extra-narration', 'revision': 1}
+    manual = {**state['drafts'][0], 'id': 'manual-cut', 'origin': 'manual', 'revision': 1}
+    state['drafts'].extend([extra, manual])
+    store.write(project, state)
+    plan.draft_id = first
+    second = _save_picture_draft(project, plan, video)
+    drafts = store.read(project)['drafts']
+    narration = [item for item in drafts if item.get('origin') == 'narration']
+    assert second == first
+    assert [item['id'] for item in narration] == [first]
+    assert narration[0]['revision'] == 2
+    assert any(item['id'] == 'manual-cut' and item['origin'] == 'manual' for item in drafts)
 
 
 def _until(sentence: str, count: int) -> str:

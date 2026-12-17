@@ -200,8 +200,8 @@ signal); every HTTP answer (even a 500) is seen. */
     api.post(`/studio/${pid}/narration`, body),
   saveNarration: (pid: string, body: { segments: { id: string; text: string; audio_mode: NarrationAudioMode }[]; blur_subtitles?: boolean; blur_custom?: boolean; blur_top?: number | null; blur_height?: number | null }): Promise<NarrationPlan> =>
     api.put(`/studio/${pid}/narration`, body),
-  synthesizeNarration: (pid: string): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/synthesize`),
-  renderNarration: (pid: string): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/render`, {}, { timeout: 30000 }),
+  synthesizeNarration: (pid: string, body: { voice?: string; speed?: number } = {}): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/synthesize`, body),
+  renderNarration: (pid: string, body: { voice?: string; speed?: number } = {}): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/render`, body, { timeout: 30000 }),
   narrationAudio: (pid: string, segmentId: string) => `${api.defaults.baseURL}/studio/${encodeURIComponent(pid)}/narration/audio/${encodeURIComponent(segmentId)}`,
   narrationVideo: (pid: string) => `${api.defaults.baseURL}/studio/${encodeURIComponent(pid)}/narration/video`,
   analyze: (pid: string, automatic = false) => observeStudioOperation('studio_rescreen', () => api.post<unknown, { analysis_run_id?: string }>(`/studio/${pid}/analyze`), (_result, props) => {

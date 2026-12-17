@@ -21,7 +21,7 @@ from backend.services.studio.models import (
     RegeneratePostCopyRequest,
     Scene,
 )
-from backend.services.studio.narration import NarrationRequest, NarrationUpdate
+from backend.services.studio.narration import NarrationRequest, NarrationUpdate, NarrationVoiceChoice
 from backend.services.studio.rough_cut import RoughCutRequest
 
 router = APIRouter()
@@ -275,21 +275,21 @@ def edit_narration(project_id: str, body: NarrationUpdate, db: Session = Depends
 
 
 @router.post("/{project_id}/narration/synthesize")
-def synthesize_narration(project_id: str, db: Session = Depends(get_db)):
+def synthesize_narration(project_id: str, body: NarrationVoiceChoice | None = None, db: Session = Depends(get_db)):
     s = _studio()
     s.project_or_404(project_id, db)
     from backend.services.studio.narration import start_synthesize
 
-    return s.call(start_synthesize, project_id)
+    return s.call(start_synthesize, project_id, body)
 
 
 @router.post("/{project_id}/narration/render")
-def render_narration(project_id: str, db: Session = Depends(get_db)):
+def render_narration(project_id: str, body: NarrationVoiceChoice | None = None, db: Session = Depends(get_db)):
     s = _studio()
     s.project_or_404(project_id, db)
     from backend.services.studio.narration import start_render
 
-    return s.call(start_render, project_id)
+    return s.call(start_render, project_id, body)
 
 
 @router.get("/{project_id}/narration/audio/{segment_id}")

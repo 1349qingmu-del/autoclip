@@ -875,7 +875,9 @@ def _clean_person_name(token: str) -> str:
         return ''
     if name.startswith(('家', '大', '小', '不', '就', '才', '个')):
         return ''
-    if name in {'哥哥', '姐姐'} or re.fullmatch(r'[大小这那一个家](?:哥|姐|小姐|先生|总)', name):
+    if name in {'哥哥', '姐姐', '儿哥', '儿歌'} or name.endswith('们'):
+        return ''
+    if re.fullmatch(r'[大小这那一个家](?:哥|姐|小姐|先生|总)', name):
         return ''
     if len(name) == 2 and name[0] == name[1] and name[0] in '好个在多谢刚知':
         return ''

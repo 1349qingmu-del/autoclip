@@ -37,7 +37,7 @@ class RoughCutRequest(BaseModel):
     target_duration: int = Field(default=90, ge=15, le=1800)
     order: OrderMode = 'chronological'
     instruction: str = Field(default='', max_length=2000)
-    beat_ids: list[str] | None = Field(default=None, max_length=30)
+    beat_ids: list[str] | None = Field(default=None, max_length=80)
     title: str = Field(default='', max_length=200)
 
 

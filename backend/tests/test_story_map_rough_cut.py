@@ -669,6 +669,9 @@ def test_bare_array_checks_match_by_position_and_keep_sentences():
     assert '而荣小姐' not in found
     assert '荣小姐' in found and '荣誉小姐' in found
     assert _clean_person_name('但荣小姐') == '荣小姐'
+    assert _clean_person_name('儿哥') == ''
+    assert _clean_person_name('同学们') == ''
+    assert _clean_person_name('叶哥') == '叶哥'
     cast = _people_mentioned(
         '有人反对，但荣小姐不认。龙总只是被质问。',
         '荣小姐说她不认。荣小姐又说了一遍。荣誉小姐问了一句。荣誉小姐又问。季总说了。季总又说。容小姐说了。容小姐又问。阿妍说了。阿妍又问。',

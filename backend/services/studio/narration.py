@@ -53,7 +53,7 @@ class NarrationRequest(BaseModel):
     style_prompt: str = Field(default='', max_length=2000)
     target_duration: int = Field(default=90, ge=15, le=1800)
     order: Order = 'chronological'
-    beat_ids: list[str] | None = Field(default=None, max_length=30)
+    beat_ids: list[str] | None = Field(default=None, max_length=80)
     voice: str = DEFAULT_VOICE
     speed: float = Field(default=1.0, ge=0.8, le=1.3)
     blur_subtitles: bool = True
@@ -83,6 +83,13 @@ class NarrationUpdate(BaseModel):
     blur_custom: bool | None = None
     blur_top: float | None = Field(default=None, ge=0, le=0.95)
     blur_height: float | None = Field(default=None, ge=0.06, le=0.4)
+
+
+class NarrationVoiceChoice(BaseModel):
+    """Voice and speed chosen at preview or render. The script stays as written."""
+    model_config = ConfigDict(extra='forbid')
+    voice: str | None = None
+    speed: float | None = Field(default=None, ge=0.8, le=1.3)
 
 
 class NarrationSegment(BaseModel):
@@ -179,7 +186,7 @@ def spoken_len(text: str) -> int:
 def beats_for_narration(story: StoryMap, order: str, beat_ids: list[str] | None, *, limit: int = 40) -> list[StoryBeat]:
     """Every beat that carries the arc. Target duration does not drop connective scenes."""
     by_id = {beat.id: beat for beat in story.beats}
-    if beat_ids:
+    if beat_ids is not None:
         chosen = [by_id[beat_id] for beat_id in beat_ids if beat_id in by_id]
     else:
         chosen = sorted(story.beats, key=lambda beat: (beat.start, beat.end))
@@ -2385,8 +2392,27 @@ def public_narration(raw: Any) -> dict[str, Any]:
     payload['has_video'] = bool(raw.get('video_rel'))
     payload['has_srt'] = bool(raw.get('srt_rel'))
     for segment in payload['segments']:
+        if segment.get('audio_mode') == 'mixed':
+            segment['audio_mode'] = 'narration'
         segment['has_audio'] = bool(segment.pop('audio_rel', ''))
     return payload
+
+
+def _apply_voice(plan: NarrationPlan, voice: str | None, speed: float | None) -> NarrationPlan:
+    updates: dict[str, Any] = {}
+    if voice:
+        updates['voice'] = normalize_voice(voice)
+    if speed is not None:
+        updates['speed'] = float(speed)
+    voice_changed = 'voice' in updates and updates['voice'] != plan.voice
+    speed_changed = 'speed' in updates and abs(float(updates['speed']) - float(plan.speed)) > 1e-6
+    if voice_changed or speed_changed:
+        updates['segments'] = [
+            segment.model_copy(update={'audio_rel': '', 'audio_duration': 0}) for segment in plan.segments
+        ]
+        updates['video_rel'] = ''
+        updates['srt_rel'] = ''
+    return plan.model_copy(update=updates) if updates else plan
 
 
 def _load_plan(project_id: str) -> NarrationPlan:
@@ -2637,6 +2663,18 @@ def get_narration(project_id: str) -> dict[str, Any]:
     return public_narration(_scrub_loaded(project_id, plan).model_dump())
 
 
+_KEPT_WARNING = '这一次没有生成成功，已保留上一次的解说。'
+
+
+def _kept_plan(request: dict, script: str, segments: list, *, message: str) -> NarrationPlan | None:
+    restored = _restore_previous_narration(request, script, segments)
+    if restored is None:
+        return None
+    restored.quality_warning = True
+    restored.message = message[:300]
+    return restored
+
+
 def _restore_previous_narration(request: dict, script: str, segments: list) -> NarrationPlan | None:
     """The last usable narration, when this generation produced only analysis."""
     if not (script or '').strip() or not segments or _is_analysis_draft(script):
@@ -2686,7 +2724,7 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
             logger.info('narration plan retry after empty fallback')
             plan = build_narration_plan(story, entries, **kwargs)
         if plan.plan_source == 'fallback' or not (plan.script or '').strip():
-            restored = _restore_previous_narration(request, kept_script, kept_segments)
+            restored = _kept_plan(request, kept_script, kept_segments, message='这一次写成了提纲分析，不是口播，已保留上一次的解说。')
             if restored is not None:
                 restored.run_id = run_id
                 restored.updated_at = store.now()
@@ -2717,7 +2755,15 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning('narration plan failed (%s)', type(exc).__name__)
         message = str(exc).strip() if isinstance(exc, UserFacingError) else '解说方案没有生成，请稍后重试'
+        restored = _kept_plan(request, kept_script, kept_segments, message=_KEPT_WARNING)
+        if restored is not None:
+            restored.run_id = run_id
+            restored.updated_at = store.now()
+            restored.error = message[:300]
+            _save(project_id, restored, run_id=run_id)
+            return
         failed = NarrationPlan(status='failed', run_id=run_id, error=message[:300], message=message[:300])
+        failed.updated_at = store.now()
         _save(project_id, failed, run_id=run_id)
 
 
@@ -2782,7 +2828,8 @@ def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
     if plan.status in ('running', 'synthesizing', 'rendering'):
         raise UserFacingError('解说正在生成，请稍后再改')
     by_id = {segment.id: segment for segment in plan.segments}
-    if [item.id for item in body.segments] and {item.id for item in body.segments} != set(by_id):
+    incoming = [item.id for item in body.segments]
+    if len(incoming) != len(set(incoming)) or any(item_id not in by_id for item_id in incoming):
         raise UserFacingError('解说片段不完整')
     same_words = (
         [item.id for item in body.segments] == [segment.id for segment in plan.segments]
@@ -2801,7 +2848,7 @@ def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
     for index, item in enumerate(body.segments, start=1):
         current = by_id[item.id].model_copy(update={
             'text': item.text.strip()[:800],
-            'audio_mode': item.audio_mode,
+            'audio_mode': 'narration' if item.audio_mode == 'mixed' else item.audio_mode,
             'audio_rel': '',
             'audio_duration': 0,
             'id': f'n{index}',
@@ -2890,11 +2937,13 @@ def _safe_plan(project_id: str) -> NarrationPlan:
         return NarrationPlan(status='failed')
 
 
-def start_synthesize(project_id: str) -> dict[str, Any]:
+def start_synthesize(project_id: str, choice: NarrationVoiceChoice | None = None) -> dict[str, Any]:
     from backend.services.studio import jobs, store
     plan = _load_plan(project_id)
     if plan.status in ('running', 'synthesizing', 'rendering'):
         raise UserFacingError('解说正在生成，请稍后再试')
+    if choice is not None:
+        plan = _apply_voice(plan, choice.voice, choice.speed)
     if not any(segment.audio_mode != 'original' and segment.text.strip() for segment in plan.segments):
         raise UserFacingError('没有需要朗读的解说词')
     run_id = uuid.uuid4().hex
@@ -3046,17 +3095,41 @@ def _save_picture_draft(project_id: str, plan: NarrationPlan, video) -> str:
         probed = 0
     duration = probed if probed > 0 else max(scene.end for scene in draft.scenes)
     intelligence.validate_scenes(draft.scenes, duration)
-    saved = store.save_draft(project_id, draft, create=True)
+    stored = store.read(project_id)
+    narration_drafts = [
+        item for item in (stored.get('drafts') or [])
+        if isinstance(item, dict) and item.get('origin') == 'narration'
+    ]
+    target = next((item for item in narration_drafts if item.get('id') == plan.draft_id), None)
+    if target is None and narration_drafts:
+        target = narration_drafts[-1]
+    if target is not None:
+        draft = draft.model_copy(update={'id': target['id'], 'revision': int(target.get('revision') or 1)})
+        saved = store.save_draft(project_id, draft, create=False)
+        keep = str(target['id'])
+
+        def prune(state):
+            state['drafts'] = [
+                item for item in state.get('drafts', [])
+                if item.get('origin') != 'narration' or item.get('id') == keep
+            ]
+            return state
+
+        store.change(project_id, prune)
+    else:
+        saved = store.save_draft(project_id, draft, create=True)
     return str(saved.get('id') or draft.id)
 
 
-def start_render(project_id: str) -> dict[str, Any]:
+def start_render(project_id: str, choice: NarrationVoiceChoice | None = None) -> dict[str, Any]:
     from backend.services.studio import jobs
     plan = _load_plan(project_id)
     if plan.status in ('running', 'synthesizing', 'rendering'):
         raise UserFacingError('解说正在生成，请稍后再试')
     if not plan.segments:
         raise UserFacingError('请先生成解说方案')
+    if choice is not None:
+        plan = _apply_voice(plan, choice.voice, choice.speed)
     run_id = uuid.uuid4().hex
     plan.status = 'rendering'
     plan.run_id = run_id

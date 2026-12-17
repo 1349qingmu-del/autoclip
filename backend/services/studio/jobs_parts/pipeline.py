@@ -262,6 +262,11 @@ def _prepare_story_subtitles(project_id):
             data['generation'].update(status='completed', story_cut=True, auto_start=False)
     _j.store.change(project_id, finish)
     _j.mark_project(project_id, 'completed', awaiting_confirmation=False, import_staging=False)
+    try:
+        from backend.services.studio.story_map import start_story_map
+        start_story_map(project_id)
+    except Exception:
+        logger.warning('story map did not start after subtitles', exc_info=True)
 
 
 @_tracked('screening')

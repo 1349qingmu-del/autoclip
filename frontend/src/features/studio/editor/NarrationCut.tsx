@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { t } from '../../../i18n'
-import { Btn, ProgressLine, Segmented, StatusDot } from '../../../ui'
+import { Btn, ProgressLine, Segmented, StatusDot, fmtDuration } from '../../../ui'
 import { studioApi, errorText } from '../api'
 import type { NarrationAudioMode, NarrationPlan, NarrationSegment, NarrationStyle, RoughCutOrder } from '../types'
 
@@ -26,8 +26,11 @@ function styleLabel(style: NarrationStyle) {
 
 function modeLabel(mode: NarrationAudioMode) {
   if (mode === 'original') return t('studio.narration.mode.original')
-  if (mode === 'mixed') return t('studio.narration.mode.mixed')
   return t('studio.narration.mode.narration')
+}
+
+function shownMode(mode: NarrationAudioMode): 'narration' | 'original' {
+  return mode === 'original' ? 'original' : 'narration'
 }
 
 const BUSY: NarrationPlan['status'][] = ['running', 'synthesizing', 'rendering']
@@ -35,13 +38,17 @@ const BUSY: NarrationPlan['status'][] = ['running', 'synthesizing', 'rendering']
 export default function NarrationCut({
   projectId,
   duration,
+  onDuration,
   order,
+  onOrder,
   beatIds,
   onSeek,
 }: {
   projectId: string
   duration: number
+  onDuration: (value: number) => void
   order: RoughCutOrder
+  onOrder: (value: RoughCutOrder) => void
   beatIds?: string[]
   onSeek?: (start: number) => void
 }) {
@@ -62,10 +69,14 @@ export default function NarrationCut({
     try {
       const next = await studioApi.narration(projectId)
       setPlan(next)
-      if (next.segments?.length && !BUSY.includes(next.status)) {
-        setEdits(next.segments)
-      } else if (next.segments?.length && edits.length === 0) {
-        setEdits(next.segments)
+      const segments = (next.segments || []).map(segment => ({
+        ...segment,
+        audio_mode: shownMode(segment.audio_mode),
+      }))
+      if (segments.length && !BUSY.includes(next.status)) {
+        setEdits(segments)
+      } else if (segments.length && edits.length === 0) {
+        setEdits(segments)
       }
       return next
     } catch (err) {
@@ -108,7 +119,7 @@ export default function NarrationCut({
         style_prompt: stylePrompt.trim(),
         target_duration: Math.max(15, Math.min(1800, Math.round(duration) || 90)),
         order,
-        beat_ids: order === 'custom' ? beatIds : undefined,
+        beat_ids: beatIds,
         voice,
         speed,
         blur_subtitles: blurOn,
@@ -129,7 +140,7 @@ export default function NarrationCut({
       segments: segments.map(segment => ({
         id: segment.id,
         text: segment.text,
-        audio_mode: segment.audio_mode,
+        audio_mode: shownMode(segment.audio_mode),
       })),
       blur_subtitles: blurOn,
       blur_custom: blurCustom,
@@ -146,13 +157,31 @@ export default function NarrationCut({
     setError('')
     try {
       if (plan && edits.length && plan.status !== 'running') await save(edits)
-      const next = await studioApi.renderNarration(projectId)
+      const next = await studioApi.renderNarration(projectId, { voice, speed })
       setPlan(next)
     } catch (err) {
       setError(errorText(err))
     } finally {
       setBusy('')
     }
+  }
+
+  const previewVoice = async () => {
+    setBusy('preview')
+    setError('')
+    try {
+      if (plan && edits.length && plan.status !== 'running') await save(edits)
+      const next = await studioApi.synthesizeNarration(projectId, { voice, speed })
+      setPlan(next)
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const remove = (index: number) => {
+    setEdits(prev => prev.length < 2 ? prev : prev.filter((_, itemIndex) => itemIndex !== index))
   }
 
   const move = (index: number, delta: number) => {
@@ -199,6 +228,27 @@ export default function NarrationCut({
         </label>
       )}
       <label className="studio-field">
+        {t('studio.story_map.target_duration')}
+        <span className="studio-story-duration">
+          <input type="number" min={15} max={1800} value={duration} onChange={event => onDuration(Number(event.target.value))} />
+          <span className="ac-unit">{t('studio.story_map.seconds')}</span>
+        </span>
+      </label>
+      <div className="studio-field">
+        {t('studio.story_map.order')}
+        <Segmented
+          size="sm"
+          ariaLabel={t('studio.story_map.order')}
+          value={order}
+          options={[
+            { value: 'chronological', label: t('studio.story_map.order_time') },
+            { value: 'cold_open', label: t('studio.story_map.order_cold') },
+            { value: 'custom', label: t('studio.story_map.order_custom') },
+          ]}
+          onChange={onOrder}
+        />
+      </div>
+      <label className="studio-field">
         {t('studio.narration.voice')}
         <select value={voice} onChange={event => setVoice(event.target.value)}>
           {VOICES.map(([id, key]) => <option key={id} value={id}>{t(key)}</option>)}
@@ -234,17 +284,16 @@ export default function NarrationCut({
               <div key={`${segment.beat_id}-${index}`} className="studio-story-beat">
                 <div className="studio-narration-line">
                   <button type="button" className="meta" onClick={() => onSeek?.(segment.play_start || segment.start)}>
-                    <span className="ac-mono">{segment.beat_id}</span>
+                    <span className="ac-mono">{fmtDuration(segment.start)}–{fmtDuration(segment.end)}</span>
                     {segment.quote ? ` · ${segment.quote}` : ''}
                   </button>
                   <Segmented
                     size="sm"
                     ariaLabel={t('studio.narration.mode.narration')}
-                    value={segment.audio_mode}
+                    value={shownMode(segment.audio_mode)}
                     options={[
                       { value: 'narration', label: modeLabel('narration') },
                       { value: 'original', label: modeLabel('original') },
-                      { value: 'mixed', label: modeLabel('mixed') },
                     ]}
                     onChange={audio_mode => setEdits(prev => prev.map((item, itemIndex) => itemIndex === index ? { ...item, audio_mode } : item))}
                   />
@@ -264,6 +313,7 @@ export default function NarrationCut({
                 <div className="studio-story-beat-move">
                   <button type="button" aria-label={t('studio.story_map.move_up')} disabled={index === 0} onClick={() => move(index, -1)}>↑</button>
                   <button type="button" aria-label={t('studio.story_map.move_down')} disabled={index === edits.length - 1} onClick={() => move(index, 1)}>↓</button>
+                  <button type="button" className="studio-narration-delete" aria-label={t('studio.narration.delete')} disabled={edits.length < 2} onClick={() => remove(index)}>{t('studio.narration.delete')}</button>
                 </div>
               </div>
             ))}
@@ -333,6 +383,7 @@ export default function NarrationCut({
           </div>
           <div className="studio-actions">
             <Btn size="sm" disabled={working} onClick={() => void save().catch(err => setError(errorText(err)))}>{t('studio.narration.save')}</Btn>
+            <Btn size="sm" loading={busy === 'preview'} disabled={working} onClick={() => void previewVoice()}>{t('studio.narration.preview')}</Btn>
             <Btn variant="cta" size="sm" loading={busy === 'render'} disabled={working} onClick={() => void renderCut()}>
               {t('studio.narration.render')}
             </Btn>

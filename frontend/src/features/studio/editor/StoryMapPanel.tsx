@@ -28,7 +28,6 @@ function actLabel(act: StoryBeat['act']) {
 export default function StoryMapPanel({
   projectId,
   onSeek,
-  onDraft,
   preparing = false,
   preparingLabel = '',
 }: {
@@ -40,7 +39,7 @@ export default function StoryMapPanel({
 }) {
   const [map, setMap] = useState<StoryMap | null>(null)
   const [loading, setLoading] = useState(true)
-  const [busy, setBusy] = useState<'map' | 'cut' | ''>('')
+  const [busy, setBusy] = useState<'map' | ''>('')
   const [error, setError] = useState('')
   const [view, setView] = useState<'time' | 'importance'>('time')
   const [focus, setFocus] = useState<'all' | 'hot'>('all')
@@ -48,8 +47,8 @@ export default function StoryMapPanel({
   const [copied, setCopied] = useState(false)
   const [order, setOrder] = useState<RoughCutOrder>('chronological')
   const [duration, setDuration] = useState(90)
-  const [instruction, setInstruction] = useState('')
   const [customIds, setCustomIds] = useState<string[]>([])
+  const [included, setIncluded] = useState<string[]>([])
 
   const reload = useCallback(async () => {
     try {
@@ -86,6 +85,18 @@ export default function StoryMapPanel({
     })
   }, [beatKey])
 
+  useEffect(() => {
+    const ids = beatKey ? beatKey.split('|') : []
+    setIncluded(prev => {
+      if (!prev.length) return ids
+      const known = new Set(ids)
+      const kept = prev.filter(id => known.has(id))
+      const added = ids.filter(id => !prev.includes(id))
+      if (!added.length && kept.length === prev.length) return prev
+      return [...kept, ...added]
+    })
+  }, [beatKey])
+
   const beats = map?.beats || []
   const byId = useMemo(() => new Map(beats.map(beat => [beat.id, beat])), [beats])
   const hot = (beat: StoryBeat) => beat.importance >= 0.7 || beat.role === 'hook' || beat.role === 'turn' || beat.role === 'climax'
@@ -96,11 +107,10 @@ export default function StoryMapPanel({
   }, [beats, byId, map?.highlights])
   const shown = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    const people = (map?.characters || []).map(person => `${person.name} ${person.description || ''}`).join(' ')
     const match = (beat: StoryBeat) => {
       if (focus === 'hot' && !hot(beat)) return false
       if (!needle) return true
-      const blob = `${beat.summary} ${beat.key_quote} ${(beat.highlights || []).join(' ')} ${people}`.toLowerCase()
+      const blob = `${beat.summary} ${beat.key_quote} ${(beat.highlights || []).join(' ')}`.toLowerCase()
       return blob.includes(needle)
     }
     if (order === 'custom') {
@@ -110,7 +120,7 @@ export default function StoryMapPanel({
     if (view === 'importance') copy.sort((a, b) => b.importance - a.importance || a.start - b.start)
     else copy.sort((a, b) => a.start - b.start)
     return copy
-  }, [beats, byId, customIds, focus, map?.characters, order, query, view])
+  }, [beats, byId, customIds, focus, order, query, view])
 
   const notes = useMemo(() => {
     if (!map) return ''
@@ -177,24 +187,17 @@ export default function StoryMapPanel({
     }
   }
 
-  const generate = async () => {
-    setBusy('cut')
-    setError('')
-    try {
-      const draft = await studioApi.roughCut(projectId, {
-        target_duration: Math.max(15, Math.min(1800, Math.round(duration) || 90)),
-        order,
-        instruction: instruction.trim(),
-        beat_ids: order === 'custom' ? customIds : undefined,
-        title: map?.logline?.slice(0, 80) || '',
-      })
-      onDraft?.(draft)
-    } catch (err) {
-      setError(errorText(err))
-    } finally {
-      setBusy('')
-    }
+  const toggleIncluded = (id: string) => {
+    setIncluded(prev => prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id])
   }
+
+  const useHotOnly = () => {
+    const ids = hotBeats.map(beat => beat.id)
+    setIncluded(ids.length ? ids : beats.map(beat => beat.id))
+  }
+
+  const selectedIds = (order === 'custom' ? customIds : [...beats].sort((a, b) => a.start - b.start).map(beat => beat.id))
+    .filter(id => included.includes(id))
 
   const running = map?.status === 'running' || busy === 'map'
   const ready = map?.status === 'completed' && beats.length > 0
@@ -244,10 +247,18 @@ export default function StoryMapPanel({
               <h4>{t('studio.story_map.hot')}</h4>
               <div className="studio-story-pills">
                 {hotBeats.map(beat => (
-                  <button key={beat.id} type="button" className="studio-story-pill" onClick={() => onSeek?.(beat)}>
-                    <span className="ac-mono">{fmtDuration(beat.start)}</span>
-                    <span>{beat.summary}</span>
-                  </button>
+                  <span key={beat.id} className="studio-story-pill">
+                    <input
+                      type="checkbox"
+                      checked={included.includes(beat.id)}
+                      aria-label={t('studio.story_map.include')}
+                      onChange={() => toggleIncluded(beat.id)}
+                    />
+                    <button type="button" onClick={() => onSeek?.(beat)}>
+                      <span className="ac-mono">{fmtDuration(beat.start)}</span>
+                      <span>{beat.summary}</span>
+                    </button>
+                  </span>
                 ))}
               </div>
             </section>
@@ -269,6 +280,7 @@ export default function StoryMapPanel({
               placeholder={t('studio.story_map.search')}
               onChange={event => setQuery(event.target.value)}
             />
+            <Btn size="sm" onClick={useHotOnly}>{t('studio.story_map.hot_only')}</Btn>
             <Btn size="sm" onClick={() => void copyNotes()}>{copied ? t('studio.story_map.copied') : t('studio.story_map.copy')}</Btn>
             <Btn size="sm" onClick={exportNotes}>{t('studio.story_map.export')}</Btn>
           </div>
@@ -294,6 +306,14 @@ export default function StoryMapPanel({
               const leads = beat.cause_of.map(id => byId.get(id)?.summary).filter(Boolean)
               return (
                 <div key={beat.id} className="studio-story-beat">
+                  <label className="studio-story-include">
+                    <input
+                      type="checkbox"
+                      checked={included.includes(beat.id)}
+                      aria-label={t('studio.story_map.include')}
+                      onChange={() => toggleIncluded(beat.id)}
+                    />
+                  </label>
                   <button type="button" className="studio-story-beat-main" onClick={() => onSeek?.(beat)}>
                     <span className="meta">
                       <span className="ac-mono">{fmtDuration(beat.start)}–{fmtDuration(beat.end)}</span>
@@ -325,53 +345,12 @@ export default function StoryMapPanel({
           <NarrationCut
             projectId={projectId}
             duration={duration}
+            onDuration={setDuration}
             order={order}
-            beatIds={order === 'custom' ? customIds : undefined}
+            onOrder={setOrder}
+            beatIds={selectedIds}
             onSeek={start => onSeek?.({ id: 'narration', act: 'act2', role: 'rising', summary: '', key_quote: '', start, end: start + 1, cause_of: [], caused_by: [], importance: 0 })}
           />
-          <div className="studio-story-cut">
-            <h3>{t('studio.story_map.rough_cut')}</h3>
-            <label className="studio-field">
-              {t('studio.story_map.target_duration')}
-              <span className="studio-story-duration">
-                <input
-                  type="number"
-                  min={15}
-                  max={1800}
-                  value={duration}
-                  onChange={event => setDuration(Number(event.target.value))}
-                />
-                <span className="ac-unit">{t('studio.story_map.seconds')}</span>
-              </span>
-            </label>
-            <div className="studio-field">
-              {t('studio.story_map.order')}
-              <Segmented
-                size="sm"
-                ariaLabel={t('studio.story_map.order')}
-                value={order}
-                options={[
-                  { value: 'chronological', label: t('studio.story_map.order_time') },
-                  { value: 'cold_open', label: t('studio.story_map.order_cold') },
-                  { value: 'custom', label: t('studio.story_map.order_custom') },
-                ]}
-                onChange={setOrder}
-              />
-            </div>
-            <label className="studio-field">
-              {t('studio.story_map.instruction')}
-              <textarea
-                rows={2}
-                maxLength={2000}
-                value={instruction}
-                placeholder={t('studio.story_map.instruction_placeholder')}
-                onChange={event => setInstruction(event.target.value)}
-              />
-            </label>
-            <Btn variant="cta" loading={busy === 'cut'} disabled={busy === 'cut' || running} onClick={() => void generate()}>
-              {t('studio.story_map.generate')}
-            </Btn>
-          </div>
         </>
       )}
     </div>
