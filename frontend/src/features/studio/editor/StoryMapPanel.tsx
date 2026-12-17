@@ -92,7 +92,7 @@ export default function StoryMapPanel({
   const hotBeats = useMemo(() => {
     const picked = (map?.highlights || []).map(id => byId.get(id)).filter((beat): beat is StoryBeat => !!beat)
     const list = picked.length ? picked : beats.filter(hot)
-    return [...list].sort((a, b) => a.start - b.start).slice(0, 8)
+    return [...list].sort((a, b) => a.start - b.start).slice(0, 10)
   }, [beats, byId, map?.highlights])
   const shown = useMemo(() => {
     const needle = query.trim().toLowerCase()

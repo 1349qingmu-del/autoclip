@@ -135,25 +135,15 @@ def test_contiguous_windows_cover_every_row_and_highlights_are_not_the_first_n()
                 'core_conflict': '有人想拦住这件事。',
                 'characters': [{'name': '对方', 'description': '不该出现'}, {'name': '阿妍', 'description': '把事情做完的人'}],
             }, ensure_ascii=False)
-        if '上一次的摘要不能用' in prompt:
-            return json.dumps({
-                'summary': '有人把这一整段里的事做完了，局面因此变了。',
-                'key_quote': '有人把一件具体的事做完了[p22.0s]',
-                'role': 'climax',
-                'importance': 0.95,
-            }, ensure_ascii=False)
-        if '第60句' in prompt:
-            return json.dumps({
-                'summary': '第60句只是开头。',
-                'key_quote': '第60句，有人把一件具体的事做完了',
-                'role': 'rising',
-                'importance': 0.5,
-            }, ensure_ascii=False)
+        body = prompt.split('字幕：', 1)[-1]
+        import re
+        match = re.search(r'第(\d+)句', body)
+        number = match.group(1) if match else '0'
         return json.dumps({
-            'summary': '有人按顺序把这段里的事做完了。',
-            'key_quote': '有人把一件具体的事做完了',
-            'role': 'rising',
-            'importance': 0.4,
+            'summary': f'第{number}句里，有人把一件具体的事做完了。',
+            'key_quote': '有人把一件具体的事做完了[p22.0s]',
+            'role': 'climax' if number == '60' else 'rising',
+            'importance': 0.95 if number == '60' else 0.4,
         }, ensure_ascii=False)
 
     story = build_story_map(rows, llm=llm)
@@ -164,7 +154,12 @@ def test_contiguous_windows_cover_every_row_and_highlights_are_not_the_first_n()
         assert earlier.end <= later.start + 0.05
     assert len(story.beats) == len(windows)
     assert all(beat.summary != _FAILED_SUMMARY for beat in story.beats)
-    assert story.highlights[0] != 'b1'
+    assert len({beat.summary for beat in story.beats}) == len(story.beats)
+    assert len(story.highlights) < len(story.beats)
+    assert story.highlights != [beat.id for beat in story.beats[:len(story.highlights)]]
+    by_id = {beat.id: beat for beat in story.beats}
+    assert [by_id[item].start for item in story.highlights] == sorted(by_id[item].start for item in story.highlights)
+    assert any(item == beat.id for beat in story.beats if '第60句' in beat.summary for item in story.highlights)
     assert '对方' not in [person.name for person in story.characters]
     assert any(person.name == '阿妍' for person in story.characters)
     assert all('[p22.0s]' not in beat.key_quote for beat in story.beats)
@@ -267,6 +262,7 @@ def test_story_map_prompt_asks_for_events_and_simplified_chinese():
     assert '谁对谁做了什么' in prompt
     assert '简体中文' in prompt
     assert '宁缺毋滥' not in prompt
+    assert '上一段摘要' not in prompt
 
 
 def test_long_story_map_chunks_retries_json_and_drops_subtitle_fragments():
@@ -429,6 +425,12 @@ def test_truncated_overview_keeps_logline_and_names_stay_people():
         _Row('小云向荣小姐问了一句'),
         _Row('荣小姐说她知道了'),
         _Row('荣小姐问他还记不记得'),
+        _Row('你应该说清楚'),
+        _Row('你应该说第二遍'),
+        _Row('理所当然说了一句'),
+        _Row('理所当然又说了一句'),
+        _Row('应怕说了出来'),
+        _Row('应怕说了第二遍'),
     ]
     names = _recurring_names(rows)
     assert '荣小姐' in names
@@ -437,13 +439,124 @@ def test_truncated_overview_keeps_logline_and_names_stay_people():
     assert '我说姐姐' not in names
     assert '你怎么' not in names
     assert '小云向荣小姐' not in names
+    assert '应该' not in names
+    assert '应怕' not in names
+    assert '李所当然' not in names
+    assert '所当然' not in names
     from backend.services.studio.story_map import _pick_highlights
     flat = _pick_highlights([
-        {'id': 'b1', 'summary': '有人按顺序把这段里的事做完了。', 'importance': 0.5, 'start': 0, 'role': 'setup'},
-        {'id': 'b2', 'summary': '她决定把信烧掉，事情因此反转。', 'importance': 0.5, 'start': 40, 'role': 'rising'},
-        {'id': 'b3', 'summary': '大家各自回家。', 'importance': 0.5, 'start': 80, 'role': 'resolution'},
+        {'id': 'b1', 'summary': '有人按顺序把这段里的事做完了。', 'importance': 0.5, 'start': 0, 'end': 30, 'role': 'setup'},
+        {'id': 'b2', 'summary': '她决定把信烧掉，事情因此反转。', 'importance': 0.5, 'start': 40, 'end': 70, 'role': 'rising'},
+        {'id': 'b3', 'summary': '大家各自回家。', 'importance': 0.5, 'start': 80, 'end': 100, 'role': 'resolution'},
     ])
-    assert [beat['id'] for beat in flat] == ['b2']
+    assert [beat['id'] for beat in flat] == ['b2', 'b3']
+    long = []
+    for index in range(12):
+        long.append({
+            'id': f'b{index + 1}',
+            'summary': '她决定离开。' if index == 9 else '有人把这段里的事做完了。',
+            'importance': 0.8 if index == 0 else 0.4,
+            'start': index * 180,
+            'end': index * 180 + 60,
+            'role': 'setup',
+        })
+    spread = _pick_highlights(long)
+    spread_ids = [beat['id'] for beat in spread]
+    assert 4 <= len(spread_ids) <= 8
+    assert len(spread_ids) < len(long)
+    assert spread_ids != [f'b{i}' for i in range(1, len(spread_ids) + 1)]
+    assert [beat['start'] for beat in spread] == sorted(beat['start'] for beat in spread)
+    assert spread[-1]['start'] > long[5]['start']
+
+
+def test_copied_summary_is_replaced_or_dropped_and_names_stay_people():
+    copied = '有人质疑2B答对数学题的合理性，认为他作弊，但最终承认他答对了，引发对他的能力和未来的讨论。'
+    rows = [
+        (0.0, 30.0, '老师把数学题写在黑板上。'),
+        (32.0, 62.0, '有人质疑2B这个选项。'),
+        (80.0, 110.0, '理发师拿起剪刀。'),
+        (112.0, 150.0, '两个人为头发吵了起来。'),
+        (170.0, 200.0, '他们走进季家的院子。'),
+        (202.0, 240.0, '保险箱的密码写在纸条上。'),
+        (260.0, 300.0, '她被调去了文学班。'),
+        (302.0, 340.0, '教室里有人在抽烟。'),
+        (360.0, 400.0, '叶哥递过一支烟。'),
+        (402.0, 440.0, '两个人站在走廊里。'),
+    ]
+    entries = [{'start': start, 'end': end, 'text': text} for start, end, text in rows]
+    prompts: list[str] = []
+
+    def llm(prompt: str) -> str:
+        prompts.append(prompt)
+        if '因果关系' in prompt or '全片' in prompt:
+            return json.dumps({
+                'logline': '开头有人讨论一道数学题，中段理发后又去了季家，后段她被调去文学班，教室里有人抽烟。',
+                'core_conflict': '祭圣英是摇摇的弟弟，荣总是摇摇的姐姐。',
+                'characters': [
+                    {'name': '应该', 'description': '普通词'},
+                    {'name': '李所当然', 'description': '从理所当然里拆出来的'},
+                    {'name': '荣小姐', 'description': '摇摇的姐姐'},
+                    {'name': '容小姐', 'description': '同一人'},
+                    {'name': '荣誉小姐', 'description': '同一人'},
+                    {'name': '祭圣英', 'description': '摇摇的弟弟'},
+                ],
+            }, ensure_ascii=False)
+        body = prompt.split('字幕：', 1)[-1]
+        if '只根据这一段' in prompt or '上一次的摘要不能用' in prompt:
+            if '剪刀' in body or '头发' in body:
+                return json.dumps({
+                    'summary': '理发师拿起剪刀，两个人为头发吵了起来。',
+                    'key_quote': '两个人为头发吵了起来',
+                    'role': 'turn',
+                    'importance': 0.84,
+                }, ensure_ascii=False)
+            if '季家' in body or '密码' in body:
+                return json.dumps({
+                    'summary': '他们走进季家，保险箱的密码写在纸条上。',
+                    'key_quote': '保险箱的密码写在纸条上',
+                    'role': 'rising',
+                    'importance': 0.7,
+                }, ensure_ascii=False)
+            if '文学' in body or '抽烟' in body:
+                return json.dumps({
+                    'summary': '她被调去文学班，教室里有人在抽烟。',
+                    'key_quote': '教室里有人在抽烟',
+                    'role': 'rising',
+                    'importance': 0.66,
+                }, ensure_ascii=False)
+        if '数学' in body or '2B' in body:
+            return json.dumps({
+                'summary': '老师把数学题写在黑板上，有人质疑2B这个选项。',
+                'key_quote': '有人质疑2B这个选项',
+                'role': 'setup',
+                'importance': 0.5,
+            }, ensure_ascii=False)
+        return json.dumps({
+            'summary': copied,
+            'key_quote': '有人质疑2B这个选项',
+            'role': 'rising',
+            'importance': 0.5,
+        }, ensure_ascii=False)
+
+    story = build_story_map(entries, llm=llm, window=WindowSize(600, 20, 8000, 'test'))
+    assert all('上一段摘要' not in prompt for prompt in prompts)
+    summaries = [beat.summary for beat in story.beats]
+    assert summaries.count(copied) == 0
+    assert summaries.count('本段未能生成摘要') == 1
+    assert any('头发' in text or '剪刀' in text for text in summaries)
+    assert any('密码' in text or '季家' in text for text in summaries)
+    assert any('文学' in text or '抽烟' in text for text in summaries)
+    assert len(set(summaries)) == len(summaries)
+    assert len(story.highlights) < len(story.beats)
+    names = [person.name for person in story.characters]
+    assert '应该' not in names
+    assert '李所当然' not in names
+    assert names.count('荣誉小姐') == 1
+    assert '荣小姐' not in names and '容小姐' not in names
+    assert all('弟弟' not in (person.description or '') and '姐姐' not in (person.description or '') for person in story.characters)
+    assert '弟弟' not in (story.core_conflict or '')
+    assert '姐姐' not in (story.core_conflict or '')
+    assert '开头' in story.logline and '中段' in story.logline and '后段' in story.logline
 
 
 def test_empty_transcript_is_refused():
