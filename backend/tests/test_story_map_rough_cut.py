@@ -91,7 +91,7 @@ def _llm(prompt: str) -> str:
 def test_story_map_aligns_quotes_and_drops_hallucinated_timestamps():
     story = build_story_map(_entries(), llm=_llm, window=WindowSize(600, 20, 8000, 'test'))
     assert story.source == 'llm'
-    assert story.logline.startswith('他说出真相')
+    assert '真相' in story.logline and '离开' in story.logline
     assert [item.name for item in story.characters] == ['他', '她']
     assert story.beats[0].start_row == 0
     assert story.beats[-1].end_row == 5
@@ -139,11 +139,13 @@ def test_contiguous_windows_cover_every_row_and_highlights_are_not_the_first_n()
         import re
         match = re.search(r'第(\d+)句', body)
         number = match.group(1) if match else '0'
+        hot = '第60句' in body
+        summary = '第60句里，阿妍把一件具体的事做完了，事情因此反转。' if hot else f'第{number}句里，有人把一件具体的事做完了。'
         return json.dumps({
-            'summary': f'第{number}句里，有人把一件具体的事做完了。',
+            'summary': summary,
             'key_quote': '有人把一件具体的事做完了[p22.0s]',
-            'role': 'climax' if number == '60' else 'rising',
-            'importance': 0.95 if number == '60' else 0.4,
+            'role': 'climax' if hot else 'rising',
+            'importance': 0.95 if hot else 0.4,
         }, ensure_ascii=False)
 
     story = build_story_map(rows, llm=llm)
@@ -217,7 +219,7 @@ def test_story_map_keeps_the_opening_and_writes_simplified_events():
             }, ensure_ascii=False)
         if '请重写这一段' in prompt and ('死了' in prompt or '刚不是' in prompt or '剛不是' in prompt):
             return json.dumps({'beats': [{
-                'summary': '她刚醒过来，发现自己刚才死了一次，后来又发现密码是自己设计的。',
+                'summary': '摇摇刚醒过来，发现自己刚才死了一次，后来又发现密码是自己设计的。',
                 'key_quote': '我刚不是死了吗',
                 'start_quote': '我刚不是死了吗',
                 'end_quote': '魂穿到了一个在乡下生活了十八年的少女身上',
@@ -261,6 +263,8 @@ def test_story_map_prompt_asks_for_events_and_simplified_chinese():
     prompt = _window_prompt(doc, 0, len(doc.rows) - 1, simplified=True)
     assert '谁对谁做了什么' in prompt
     assert '简体中文' in prompt
+    assert '不要按顺序逐句复述' in prompt
+    assert '威胁' in prompt
     assert '宁缺毋滥' not in prompt
     assert '上一段摘要' not in prompt
 
@@ -280,7 +284,7 @@ def test_long_story_map_chunks_retries_json_and_drops_subtitle_fragments():
         if '核心冲突' in prompt or '因果关系' in prompt:
             return json.dumps({
                 'logline': '人物把一件件具体的事做完，旁人一直在笑。',
-                'core_conflict': '有人想用笑声把事情盖过去。',
+                'core_conflict': '人物把这段里的事做完了。',
                 'characters': [{'name': '人物', 'description': '一路把事情做完的人'}],
             }, ensure_ascii=False)
         if '请重写这一段' in prompt:
@@ -449,7 +453,7 @@ def test_truncated_overview_keeps_logline_and_names_stay_people():
         {'id': 'b2', 'summary': '她决定把信烧掉，事情因此反转。', 'importance': 0.5, 'start': 40, 'end': 70, 'role': 'rising'},
         {'id': 'b3', 'summary': '大家各自回家。', 'importance': 0.5, 'start': 80, 'end': 100, 'role': 'resolution'},
     ])
-    assert [beat['id'] for beat in flat] == ['b2', 'b3']
+    assert [beat['id'] for beat in flat] == ['b2']
     long = []
     for index in range(12):
         long.append({
@@ -462,11 +466,9 @@ def test_truncated_overview_keeps_logline_and_names_stay_people():
         })
     spread = _pick_highlights(long)
     spread_ids = [beat['id'] for beat in spread]
-    assert 4 <= len(spread_ids) <= 8
-    assert len(spread_ids) < len(long)
-    assert spread_ids != [f'b{i}' for i in range(1, len(spread_ids) + 1)]
+    assert spread_ids == ['b10']
+    assert 'b1' not in spread_ids
     assert [beat['start'] for beat in spread] == sorted(beat['start'] for beat in spread)
-    assert spread[-1]['start'] > long[5]['start']
 
 
 def test_copied_summary_is_replaced_or_dropped_and_names_stay_people():
@@ -551,12 +553,115 @@ def test_copied_summary_is_replaced_or_dropped_and_names_stay_people():
     names = [person.name for person in story.characters]
     assert '应该' not in names
     assert '李所当然' not in names
-    assert names.count('荣誉小姐') == 1
-    assert '荣小姐' not in names and '容小姐' not in names
+    assert '姐姐' not in names and '季家' not in names
+    assert '荣小姐' not in names and '容小姐' not in names and '荣誉小姐' not in names
+    assert '祭圣英' not in names
     assert all('弟弟' not in (person.description or '') and '姐姐' not in (person.description or '') for person in story.characters)
     assert '弟弟' not in (story.core_conflict or '')
     assert '姐姐' not in (story.core_conflict or '')
-    assert '开头' in story.logline and '中段' in story.logline and '后段' in story.logline
+    assert '继承人' not in (story.core_conflict or '')
+    assert '数学' in story.logline
+    assert '头发' in story.logline or '剪刀' in story.logline
+    assert '抽烟' in story.logline or '文学' in story.logline
+
+
+def test_verification_rewrites_a_threat_and_keeps_a_usable_summary():
+    rows = [
+        (0.0, 30.0, '父亲说再闹就把你送回乡下。'),
+        (32.0, 70.0, '女儿低头没有接话。'),
+        (90.0, 120.0, '摇摇把信交给了姐姐。'),
+        (122.0, 160.0, '姐姐把信收了起来。'),
+    ]
+    entries = [{'start': start, 'end': end, 'text': text} for start, end, text in rows]
+
+    def llm(prompt: str) -> str:
+        if '核对' in prompt:
+            return json.dumps({'items': [
+                {'id': 'w0', 'ok': False, 'rewrite': '父亲威胁要把女儿送回乡下，这件事还没有发生。'},
+                {'id': 'w1', 'ok': False, 'rewrite': ''},
+            ]}, ensure_ascii=False)
+        if '因果关系' in prompt:
+            return json.dumps({
+                'logline': '父亲把女儿送回了乡下，后来又发生了血缘秘密。',
+                'core_conflict': '季家的继承人在争夺密码。',
+                'characters': [
+                    {'name': '姐姐', 'description': '摇摇的亲属'},
+                    {'name': '季家', 'description': '大家族'},
+                    {'name': '父亲', 'description': '最终把女儿送回乡下的人'},
+                    {'name': '啊啊', 'description': '噪音'},
+                ],
+            }, ensure_ascii=False)
+        if '送回乡下' in prompt:
+            return json.dumps({
+                'summary': '父亲最终把女儿送回了乡下。',
+                'key_quote': '送回乡下',
+                'role': 'rising',
+                'importance': 0.55,
+            }, ensure_ascii=False)
+        return json.dumps({
+            'summary': '摇摇把信交给了姐姐，姐姐把信收了起来。',
+            'key_quote': '摇摇把信交给了姐姐',
+            'role': 'rising',
+            'importance': 0.4,
+        }, ensure_ascii=False)
+
+    story = build_story_map(entries, llm=llm, window=WindowSize(600, 20, 8000, 'test'))
+    assert any('威胁' in beat.summary for beat in story.beats)
+    assert all('最终把女儿送回了乡下' not in beat.summary for beat in story.beats)
+    assert all(beat.summary != '本段未能生成摘要' for beat in story.beats)
+    names = [person.name for person in story.characters]
+    assert '姐姐' not in names
+    assert '季家' not in names
+    assert '啊啊' not in names
+    assert '继承人' not in (story.core_conflict or '')
+    assert '血缘' not in story.logline
+
+
+def test_highlights_follow_turns_not_time_slices():
+    from backend.services.studio.story_map import _pick_highlights
+    beats = [
+        {'id': 'b1', 'summary': '她魂穿到了一个乡下少女身上。', 'importance': 0.5, 'start': 0, 'end': 40, 'role': 'hook'},
+        {'id': 'b2', 'summary': '父亲说了一句，女儿回了一句，季总又说了一句。', 'importance': 0.9, 'start': 50, 'end': 90, 'role': 'rising'},
+        {'id': 'b3', 'summary': '太奶奶还活着，真实身份揭开了。', 'importance': 0.6, 'start': 100, 'end': 140, 'role': 'turn'},
+        {'id': 'b4', 'summary': '大家沉默了一会儿。', 'importance': 0.8, 'start': 150, 'end': 180, 'role': 'rising'},
+        {'id': 'b5', 'summary': '她决定把真相说出来。', 'importance': 0.55, 'start': 400, 'end': 440, 'role': 'resolution'},
+    ]
+    picked = [beat['id'] for beat in _pick_highlights(beats)]
+    assert picked[0] == 'b1'
+    assert 'b3' in picked
+    assert 'b5' in picked
+    assert 'b2' not in picked
+    assert 'b4' not in picked
+    assert all(abs(int(left[1:]) - int(right[1:])) > 1 for left, right in zip(picked, picked[1:]))
+
+
+def test_frequent_spelling_wins_and_noise_is_not_a_name():
+    from backend.services.studio.story_map import _canonical_map, _recurring_names
+
+    class _Row:
+        def __init__(self, text):
+            self.text = text
+
+    rows = [
+        _Row('荣誉小姐说她知道了'),
+        _Row('荣誉小姐问他还记不记得'),
+        _Row('荣誉小姐把信放下'),
+        _Row('荣小姐说了一句'),
+        _Row('啊啊说了两遍'),
+        _Row('啊啊又说了一遍'),
+        _Row('嗯呃叫了一声'),
+        _Row('嗯呃又叫了一声'),
+    ]
+    names = _recurring_names(rows)
+    assert '荣誉小姐' in names or '荣小姐' in names
+    assert '啊啊' not in names
+    assert '嗯呃' not in names
+    mapping = _canonical_map(''.join(row.text for row in rows), ['荣小姐', '容小姐', '荣誉小姐'])
+    assert mapping.get('荣小姐') == '荣誉小姐'
+    assert mapping.get('容小姐') == '荣誉小姐'
+    transcript = '荣小姐说。荣小姐问。荣小姐走了。荣誉小姐点头。'
+    other = _canonical_map(transcript, ['荣小姐', '荣誉小姐'])
+    assert other.get('荣誉小姐') == '荣小姐'
 
 
 def test_empty_transcript_is_refused():

@@ -830,7 +830,7 @@ def _clean_person_name(token: str) -> str:
         return ''
     if any(char in name for char in _NAME_PARTICLE):
         return ''
-    if _idiom_name(name):
+    if _idiom_name(name) or _noise_name(name) or _bare_relation(name) or _family_label(name):
         return ''
     if re.fullmatch(r'[大小这那一](?:小姐|先生|姐姐|哥哥)', name):
         return ''
@@ -875,6 +875,27 @@ def _idiom_name(name: str) -> bool:
     return token in '理所当然'
 
 
+def _noise_name(name: str) -> bool:
+    """Filler sounds are ASR noise. A doubled name such as 摇摇 is still a person."""
+    token = (name or '').strip()
+    fillers = '嗯呃啊哦唔嘛咦唉哈'
+    if len(token) >= 2 and len(set(token)) == 1 and token[0] in fillers:
+        return True
+    return any(char in fillers for char in token)
+
+
+def _bare_relation(name: str) -> bool:
+    return (name or '').strip() in {
+        '姐姐', '妹妹', '哥哥', '弟弟', '父亲', '母亲', '爸爸', '妈妈',
+        '儿子', '女儿', '爷爷', '奶奶', '丈夫', '妻子', '前夫', '前妻',
+    }
+
+
+def _family_label(name: str) -> bool:
+    """季家 / 荣家 name a household, not a person."""
+    return bool(re.fullmatch(r'[\u4e00-\u9fff]{1,2}家', (name or '').strip()))
+
+
 def _window_prompt(
     doc, first: int, last: int, *, simplified: bool = False,
     names: list[str] | None = None, before: str = '', after: str = '', only_this: bool = False,
@@ -889,10 +910,11 @@ def _window_prompt(
         context += f'相邻字幕（不要写进摘要）：上一段末尾「{before}」下一段开头「{after}」\n'
     return (
         '你是剧情编辑。下面是连续的一段字幕，必须整段读完再写，不要只看第一句。\n'
-        '找出这一段里发生的事：谁对谁做了什么，为什么，结果是什么。\n'
-        'summary 只用一两句白话，写字幕里能直接看出来的事。谁做了什么要写清楚。\n'
-        '动机如果字幕没说，写不确定，不要编造。不要把数字或选项（如 2B）当成人物。\n'
-        '不要把字幕原句用句号串起来，不要只抄其中一行。\n'
+        'summary 用一两句白话，写这一场发生了什么，以及谁对谁做了什么。\n'
+        '人名必须出现在这一段字幕里。不要按顺序逐句复述。\n'
+        '不要把威胁、计划或愿望写成已经发生的事。不要补充字幕里没有的事。\n'
+        '说不清是谁时，只写动作，不要猜测谁是谁的亲属。动机没说就不要编。\n'
+        '不要把数字或选项（如 2B）当成人物。不要把字幕原句用句号串起来，不要只抄其中一行。\n'
         f'可以参考的人名：{people}。\n'
         f'{context}'
         'key_quote 从本段字幕里抄一句有信息的原话，不要带时间标记。\n'
@@ -914,10 +936,11 @@ def _synth_prompt(beats: list[dict[str, Any]], *, simplified: bool = False) -> s
     body = '\n'.join(lines)
     return (
         '根据这些按时间排列的段落摘要，写全片概览。不要输出因果关系以外的拍点列表。\n'
-        'logline 用 2 到 3 句写全片，必须包括开头、中段的发展、后段的发展，不要只写开头。\n'
-        'core_conflict 一句，只写主要冲突。人物最多 8 个，name 必须是人名。\n'
-        '关系只有在多段摘要里反复出现时才写。同一人的不同写法（如荣小姐、容小姐、荣誉小姐）合并成一个。\n'
-        '不要根据谐音猜测关系，不要把普通词、代词或词碎片写成人物。links 可以省略。\n'
+        '每一句都必须能在某条摘要里找到依据。不要补充摘要里没有的事，不要把威胁写成既成事实。\n'
+        'logline 用 2 到 3 句，按时间写开头、中段的发展、后段的发展。\n'
+        'core_conflict 一句，只写摘要里反复出现的主要冲突。\n'
+        '人物最多 8 个。name 必须是摘要里的人名，不要写姐姐、妹妹这种关系词，也不要写季家、荣家这种家名。\n'
+        'description 只复述摘要里已经写明的事。同一人的不同写法用出现最多的那一种。links 可以省略。\n'
         + ('全部用简体中文，不要写繁体。\n' if simplified else '')
         + '只返回 JSON：{"logline":"...","core_conflict":"...","characters":[{"name":"...","description":"..."}]}\n\n'
         f'拍点：\n{body}'
@@ -950,6 +973,8 @@ def _payload_ready(parsed: dict[str, Any], required: str) -> bool:
         return isinstance(parsed.get('beats'), list) or bool(str(parsed.get('summary') or '').strip())
     if required == 'logline':
         return bool(str(parsed.get('logline') or '').strip()) or isinstance(parsed.get('characters'), list)
+    if required == 'verify':
+        return isinstance(parsed.get('items'), list) or 'ok' in parsed
     return True
 
 
@@ -1185,6 +1210,8 @@ def _keep_character(name: str) -> bool:
     cleaned = (name or '').strip()
     if not cleaned or cleaned in _BAD_NAMES or cleaned in _NAME_STOP or _idiom_name(cleaned):
         return False
+    if _noise_name(cleaned) or _bare_relation(cleaned) or _family_label(cleaned):
+        return False
     if any(char.isdigit() for char in cleaned) or '2B' in cleaned.upper():
         return False
     return True
@@ -1252,7 +1279,7 @@ def _same_person(left: str, right: str) -> bool:
     return False
 
 
-def _group_character_variants(people: list[dict[str, str]]) -> list[dict[str, str]]:
+def _group_character_variants(people: list[dict[str, str]], transcript: str = '') -> list[dict[str, str]]:
     if not people:
         return []
     parent = list(range(len(people)))
@@ -1272,7 +1299,7 @@ def _group_character_variants(people: list[dict[str, str]]) -> list[dict[str, st
         groups.setdefault(find(index), []).append(person)
     merged: list[dict[str, str]] = []
     for group in groups.values():
-        best = max(group, key=lambda item: len(item['name']))
+        best = max(group, key=lambda item: (str(transcript).count(item['name']), len(item['name'])))
         description = next((item.get('description') or '' for item in group if item.get('description')), '')
         merged.append({'name': best['name'], 'description': description})
     return merged
@@ -1285,8 +1312,164 @@ def _relationship_repeated(word: str, summaries: list[str]) -> bool:
     return sum(1 for text in summaries if word in text) >= 2
 
 
+def _overview_pieces(text: str) -> list[str]:
+    pieces: list[str] = []
+    for clause in re.split(r'[。！？；]', text or ''):
+        bits = [bit.strip(' ，,') for bit in re.split(r'[，,]', clause) if bit.strip(' ，,')]
+        pieces.extend(bits)
+    return pieces
+
+
+def _clause_supported(clause: str, summaries: list[str]) -> bool:
+    """A claim stays when one beat summary already says most of the same thing."""
+    grams = _content_bigrams(clause)
+    if len(grams) < 2:
+        return False
+    for summary in summaries:
+        shared = grams & _content_bigrams(summary)
+        if len(shared) >= 2 and len(shared) / len(grams) >= 0.45:
+            return True
+    return False
+
+
+def _relation_blocked(clause: str, summaries: list[str]) -> bool:
+    return any(word in clause and not _relationship_repeated(word, summaries) for word in _RELATION_WORDS)
+
+
+def _ground_overview(text: str, summaries: list[str], limit: int) -> str:
+    kept = [
+        piece for piece in _overview_pieces(text)
+        if not _relation_blocked(piece, summaries) and _clause_supported(piece, summaries)
+    ]
+    return '。'.join(kept)[:limit]
+
+
+def _summary_reflected(summary: str, text: str) -> bool:
+    """The overview has to carry this beat, not merely share one word with it."""
+    grams = _content_bigrams(summary)
+    if len(grams) < 2:
+        return True
+    shared = grams & _content_bigrams(text)
+    return len(shared) >= 2 and len(shared) / len(grams) >= 0.45
+
+
+def _covers_arc(text: str, beats: list[dict[str, Any]]) -> bool:
+    real = [str(beat.get('summary') or '') for beat in beats if beat.get('summary') not in ('', _FAILED_SUMMARY)]
+    if not text or not real:
+        return False
+    if len(real) < 3:
+        return all(_summary_reflected(summary, text) for summary in real)
+    return _summary_reflected(real[0], text) and _summary_reflected(real[-1], text)
+
+
+def _canonical_map(text: str, names: list[str]) -> dict[str, str]:
+    """Map a spelling to the form that actually appears most often. Do not invent a new one."""
+    pool = {name for name in names if name}
+    for token in re.findall(r'[\u4e00-\u9fff]{1,3}(?:小姐|先生|姐姐|哥哥)', text or ''):
+        cleaned = _clean_person_name(token)
+        if cleaned:
+            pool.add(cleaned)
+    ordered = sorted(pool, key=len, reverse=True)
+    parent = {name: name for name in ordered}
+
+    def find(name: str) -> str:
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    for index, left in enumerate(ordered):
+        for right in ordered[index + 1:]:
+            if _same_person(left, right):
+                parent[find(right)] = find(left)
+    groups: dict[str, list[str]] = {}
+    for name in ordered:
+        groups.setdefault(find(name), []).append(name)
+    mapping: dict[str, str] = {}
+    for group in groups.values():
+        best = max(group, key=lambda name: ((text or '').count(name), len(name)))
+        for name in group:
+            if name != best:
+                mapping[name] = best
+    return mapping
+
+
+def _apply_spelling(text: str, mapping: dict[str, str]) -> str:
+    for variant in sorted(mapping, key=len, reverse=True):
+        canon = mapping[variant]
+        if variant and canon and variant != canon and variant in text:
+            text = text.replace(variant, canon)
+    return text
+
+
+def _verify_prompt(batch: list[dict[str, Any]]) -> str:
+    blocks = []
+    for item in batch:
+        spoken = '\n'.join(item['lines'])
+        blocks.append(f"[{item['key']}]\n摘要：{item['summary']}\n对白：\n{spoken}")
+    return (
+        '你在核对剧情摘要。每一段都有一个摘要和它自己的对白。\n'
+        '判断摘要是否和这段对白一致：谁做了什么有没有说反，有没有把威胁、计划或愿望写成已经发生，有没有写对白里没有的事。\n'
+        'ok 为 true 表示摘要可以留下。ok 为 false 时，rewrite 只用这段对白重写一两句，写清谁做了什么，不要逐句复述。\n'
+        '只返回 JSON：{"items":[{"id":"w0","ok":true,"rewrite":""}]}\n\n'
+        + '\n\n'.join(blocks)
+    )
+
+
+def _verify_items(parsed: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = parsed.get('items') if isinstance(parsed, dict) else None
+    if not isinstance(raw, list):
+        raw = [parsed] if isinstance(parsed, dict) and 'ok' in parsed else []
+    found: dict[str, dict[str, Any]] = {}
+    for item in raw:
+        if isinstance(item, dict) and 'ok' in item:
+            found[str(item.get('id') or '')] = item
+    return found
+
+
+def _ok_flag(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {'true', 'yes', '1', '是'}
+    return bool(value)
+
+
+def _verify_summaries(doc, spans: list[tuple[int, int]], beats: list[dict[str, Any]], caller: Llm) -> list[dict[str, Any]]:
+    """Ask once whether each summary matches its lines. A bad one is rewritten only if the rewrite also matches."""
+    checked = [dict(beat) for beat in beats]
+    batch: list[dict[str, Any]] = []
+    for index, beat in enumerate(checked):
+        if beat['summary'] == _FAILED_SUMMARY:
+            continue
+        first, last = spans[index]
+        batch.append({
+            'key': f'w{index}',
+            'index': index,
+            'summary': beat['summary'],
+            'lines': [doc.rows[row].text for row in range(first, last + 1)],
+        })
+    for start in range(0, len(batch), 8):
+        chunk = batch[start:start + 8]
+        try:
+            parsed = _call_json(caller, _verify_prompt(chunk), required='verify')
+        except Exception as exc:  # noqa: BLE001 - an unanswered check keeps the summary
+            logger.info('story map verify skipped (%s)', type(exc).__name__)
+            continue
+        updates = _verify_items(parsed)
+        for item in chunk:
+            verdict = updates.get(item['key'])
+            if verdict is None or 'ok' not in verdict or _ok_flag(verdict.get('ok')):
+                continue
+            rewrite = str(verdict.get('rewrite') or '').strip()
+            if rewrite and _window_summary_ok(rewrite, item['lines'], item['lines']):
+                checked[item['index']]['summary'] = rewrite[:240]
+    return checked
+
+
+_PREMISE_CUES = ('魂穿', '穿越', '重生', '穿到', '醒来')
+
+
 def _highlight_cap(beats: list[dict[str, Any]]) -> int:
-    """About 4–6 moments for a short film, 6–10 for a long one. Never every beat."""
+    """A ceiling, not a quota. A short film stays under six; a long one under ten."""
     if len(beats) <= 1:
         return len(beats)
     end = float(beats[-1].get('end', beats[-1]['start']))
@@ -1295,35 +1478,77 @@ def _highlight_cap(beats: list[dict[str, Any]]) -> int:
     return max(1, min(cap, len(beats) - 1))
 
 
+def _key_score(beat: dict[str, Any]) -> float:
+    """Plot turns outrank a high importance number on an ordinary scene."""
+    summary = str(beat.get('summary') or '')
+    if not summary or summary == _FAILED_SUMMARY:
+        return 0.0
+    score = float(_turn_signal(summary) * 2)
+    if any(word in summary for word in _PREMISE_CUES):
+        score += 3
+    role = str(beat.get('role') or '')
+    if role in ('hook', 'turn', 'climax'):
+        score += 3
+    elif role == 'resolution':
+        score += 1
+    score += float(beat.get('importance') or 0)
+    if summary.count('，') + summary.count(',') >= 3:
+        score -= 4
+    return score
+
+
+def _opening_qualifies(beat: dict[str, Any]) -> bool:
+    summary = str(beat.get('summary') or '')
+    if not summary or summary == _FAILED_SUMMARY:
+        return False
+    if any(word in summary for word in _PREMISE_CUES):
+        return True
+    return str(beat.get('role') or '') == 'hook' and _key_score(beat) >= 2
+
+
+def _ending_qualifies(beat: dict[str, Any]) -> bool:
+    summary = str(beat.get('summary') or '')
+    if str(beat.get('role') or '') != 'resolution' or not summary or summary == _FAILED_SUMMARY:
+        return False
+    return _turn_signal(summary) > 0 or float(beat.get('importance') or 0) >= 0.6
+
+
 def _pick_highlights(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """A few moments spread over the timeline. Role order must not put the ending first."""
+    """Key turns, the opening premise, and a real ending. Not one beat per time slice."""
     if not beats:
         return []
+    if len(beats) == 1:
+        return list(beats)
     cap = _highlight_cap(beats)
-    if cap >= len(beats) and len(beats) <= 3:
-        return sorted(beats, key=lambda beat: float(beat['start']))
-    start = float(beats[0]['start'])
-    span = max(0.1, float(beats[-1].get('end', beats[-1]['start'])) - start)
-    width = span / cap
-    buckets: list[list[dict[str, Any]]] = [[] for _ in range(cap)]
-    for beat in beats:
-        index = min(cap - 1, int((float(beat['start']) - start) / width))
-        buckets[index].append(beat)
-    picked: list[dict[str, Any]] = []
-    for bucket in buckets:
-        if not bucket:
+
+    def clearer_neighbor(index: int) -> bool:
+        mine = _key_score(beats[index])
+        for other in (index - 1, index + 1):
+            if 0 <= other < len(beats) and _key_score(beats[other]) > mine:
+                return True
+        return False
+
+    picked: list[int] = []
+
+    def adjacent(index: int) -> bool:
+        return any(abs(index - chosen) <= 1 for chosen in picked)
+
+    if _opening_qualifies(beats[0]) and not clearer_neighbor(0):
+        picked.append(0)
+    last = len(beats) - 1
+    if last != 0 and _ending_qualifies(beats[last]) and not adjacent(last) and not clearer_neighbor(last):
+        picked.append(last)
+    order = sorted(range(len(beats)), key=lambda index: (-_key_score(beats[index]), float(beats[index]['start'])))
+    for index in order:
+        if len(picked) >= cap:
+            break
+        if index in picked or adjacent(index) or clearer_neighbor(index):
             continue
-        best = max(
-            bucket,
-            key=lambda beat: (
-                _turn_signal(str(beat['summary'])),
-                float(beat['importance']),
-                -float(beat['start']),
-            ),
-        )
-        picked.append(best)
-    picked.sort(key=lambda beat: float(beat['start']))
-    return picked[:cap]
+        if _key_score(beats[index]) < 2:
+            continue
+        picked.append(index)
+    picked.sort()
+    return [beats[index] for index in picked]
 
 
 def build_story_map(
@@ -1372,8 +1597,18 @@ def build_story_map(
             saw_model = True
         collected.append(beat)
     collected = _refresh_copied_summaries(doc, spans, collected, _with_room, simplified, names)
+    collected = _verify_summaries(doc, spans, collected, _with_room)
     source: Literal['llm', 'transcript'] = 'llm' if saw_model else 'transcript'
     collected = _assign_ids(collected)
+    transcript = '\n'.join(row.text for row in doc.rows)
+    summary_blob = '\n'.join(str(beat.get('summary') or '') for beat in collected)
+    observed = [
+        cleaned for token in re.findall(r'[\u4e00-\u9fff]{1,3}(?:小姐|先生|姐姐|哥哥)', summary_blob)
+        if (cleaned := _clean_person_name(token))
+    ]
+    spelling = _canonical_map(transcript, names + observed)
+    for beat in collected:
+        beat['summary'] = _apply_spelling(str(beat.get('summary') or ''), spelling)
     logline = ''
     core_conflict = ''
     characters: list[dict[str, str]] = []
@@ -1393,21 +1628,35 @@ def build_story_map(
     if not characters:
         characters = [person for person in _characters_from_beats(collected) if _keep_character(person['name'])]
     summaries = [str(beat.get('summary') or '') for beat in collected if beat.get('summary') != _FAILED_SUMMARY]
-    characters = _group_character_variants(characters)
+    characters = _group_character_variants(characters, transcript)
+    grounded_people: list[dict[str, str]] = []
     for person in characters:
-        for word in _RELATION_WORDS:
-            if word in (person.get('description') or '') and not _relationship_repeated(word, summaries):
-                person['description'] = ''
-                break
+        person['name'] = _apply_spelling(_simplify_text(person['name']), spelling)
+        if not _keep_character(person['name']):
+            continue
+        if summaries and not any(person['name'] in text for text in summaries):
+            continue
+        description = _apply_spelling(_simplify_text(person.get('description') or ''), spelling)
+        if description and (_relation_blocked(description, summaries) or not _clause_supported(description, summaries)):
+            description = ''
+        person['description'] = description
+        grounded_people.append(person)
+    characters = grounded_people
     row_lines = [row.text for row in doc.rows]
     logline, core_conflict, characters, collected = _finish_story_text(logline, core_conflict, characters, collected)
+    logline = _apply_spelling(logline, spelling)
+    core_conflict = _apply_spelling(core_conflict, spelling)
     if not _summary_ok(logline, row_lines):
+        logline = ''
+    else:
+        logline = _ground_overview(logline, summaries, 300)
+    if not logline or not _covers_arc(logline, collected):
         logline = _compose_logline(collected, row_lines) or '整段对白没有整理成剧情摘要。'
-    if core_conflict and any(
-        word in core_conflict and not _relationship_repeated(word, summaries) for word in _RELATION_WORDS
-    ):
-        core_conflict = ''
     if not _summary_ok(core_conflict, row_lines):
+        core_conflict = ''
+    else:
+        core_conflict = _ground_overview(core_conflict, summaries, 200)
+    if not core_conflict:
         core_conflict = _compose_conflict(collected, row_lines)
     ranked = _pick_highlights([
         beat for beat in collected
