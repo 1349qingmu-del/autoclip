@@ -840,11 +840,31 @@ def scene_windows(rows) -> list[tuple[int, int]]:
 _NAME_PARTICLE = frozenset('我你的说与怎么他她它')
 
 
+_LEADING_WORDS = ('于是', '所以', '然后', '不过', '可是', '但是')
+_LEADING_CHARS = '但可却而并又也就才还再只都为和跟把被让向给'
+
+
+def _strip_leading_joiners(token: str) -> str:
+    """但荣小姐 is 荣小姐. The comma before 但 is not the start of a name."""
+    name = (token or '').strip()
+    changed = True
+    while changed and name:
+        changed = False
+        for word in _LEADING_WORDS:
+            if name.startswith(word) and len(name) - len(word) >= 2:
+                name = name[len(word):]
+                changed = True
+                break
+        else:
+            if len(name) > 2 and name[0] in _LEADING_CHARS:
+                name = name[1:]
+                changed = True
+    return name
+
+
 def _clean_person_name(token: str) -> str:
     """A 2–3 character name, or a short 小姐/先生 title. Phrases with 我/的/说 stay out."""
-    name = (token or '').strip()
-    while len(name) > 2 and name[0] in '而为和跟把被让向给':
-        name = name[1:]
+    name = _strip_leading_joiners(token)
     titled = re.fullmatch(r'[\u4e00-\u9fff]{1,2}(?:小姐|先生|总)', name)
     plain = re.fullmatch(r'[\u4e00-\u9fff]{2,3}', name)
     if not titled and not plain:
@@ -864,12 +884,13 @@ def _clean_person_name(token: str) -> str:
     return name
 
 
-def _names_addressed(text: str) -> list[str]:
+def _names_addressed(text: str, *, limit: int = 8) -> list[str]:
     """Names used as a subject or a form of address. Unsure candidates are omitted."""
     counts: dict[str, int] = {}
-    # 道 in 知道 is not a speech verb. 而/为 before a title is not part of the name.
+    # 道 in 知道 is not a speech verb. A comma before 但 is not the start of 但荣小姐.
+    boundary = f'(?:^|[，,。！？!?\\s{_LEADING_CHARS}])'
     patterns = (
-        r'(?:^|[，,。！？!?\s而为和跟把被让向给])([\u4e00-\u9fff]{1,2}(?:小姐|先生|总))',
+        boundary + r'([\u4e00-\u9fff]{1,2}(?:小姐|先生|总))',
         r'(?:^|[，,。！？!?\s])([\u4e00-\u9fff]{2,3})(?:说|问|(?<!知)道|叫)',
     )
     for pattern in patterns:
@@ -879,7 +900,7 @@ def _names_addressed(text: str) -> list[str]:
                 continue
             counts[name] = counts.get(name, 0) + 1
     kept = [name for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])) if count >= 2]
-    return kept[:8]
+    return kept[:limit]
 
 
 def _recurring_names(rows) -> list[str]:
@@ -1092,27 +1113,34 @@ def _compose_logline(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
     return text
 
 
-_GENERIC_CONFLICT = ('争吵', '冲突', '反对', '拒绝', '决定', '离开', '揭开', '对质', '威胁', '发现')
-
-
 def _compose_conflict(beats: list[dict[str, Any]], row_lines: list[str], names: list[str] | None = None) -> str:
-    """A conflict between accepted names, or a neutral sentence when the names are not reliable."""
+    """Two accepted names, or the middle turn when the sides are not reliable."""
     real = _real_beats(beats, row_lines)
     if not real:
         return '人物之间的分歧还没有从这些段落里确定。'
-    summaries = [str(beat.get('summary') or '') for beat in real]
-    repeated = [word for word in _GENERIC_CONFLICT if sum(word in text for text in summaries) >= 2]
-    if not repeated:
-        repeated = [word for word in _GENERIC_CONFLICT if any(word in text for text in summaries)]
-    topic = '、'.join(repeated[:2]) if repeated else '分歧'
     clean: list[str] = []
     for name in names or []:
         kept = _clean_person_name(name)
         if kept and kept not in clean:
             clean.append(kept)
     if len(clean) >= 2:
-        return f'{clean[0]}与{clean[1]}之间的主要冲突是{topic}。'[:200]
-    return f'全片的主要冲突是人物之间反复出现的{topic}。'[:200]
+        return f'{clean[0]}与{clean[1]}的分歧贯穿全片。'[:200]
+    middle = _middle_summary(real)
+    if middle:
+        return middle if middle.endswith('。') else f'{middle}。'
+    return '人物之间的分歧还没有从这些段落里确定。'
+
+
+def _middle_summary(real: list[dict[str, Any]]) -> str:
+    if not real:
+        return ''
+    if len(real) < 3:
+        return _sentence(real[min(1, len(real) - 1)]['summary'])
+    pool = real[1:-1]
+    best = max(pool, key=lambda beat: (_key_score(beat), -float(beat['start'])))
+    if _key_score(best) <= 0:
+        best = pool[len(pool) // 2]
+    return _sentence(best['summary'])
 
 
 _NAME_STOP = frozenset({
@@ -1728,20 +1756,58 @@ def _once_only_fragment(name: str, text: str) -> bool:
     return not (len(name) == 2 and name[0] == name[1])
 
 
+def _appears_as_name(name: str, text: str) -> bool:
+    """荣小姐 inside 但荣小姐 counts. 向姐姐 inside 容日向姐姐 does not."""
+    start = 0
+    while True:
+        index = text.find(name, start)
+        if index < 0:
+            return False
+        prev = text[index - 1] if index else ''
+        if not prev or prev in '，,。！？!? \n\t' or prev in _LEADING_CHARS:
+            return True
+        start = index + len(name)
+
+
 def _people_mentioned(blob: str, transcript: str) -> list[str]:
-    """The recurring-name list, then fragments removed. A name must also appear in a summary."""
-    source = f'{transcript}\n{blob}'
-    kept: list[str] = []
-    for name in _names_addressed(source):
-        if _cut_from_longer_name(name, source) or _relation_style_name(name):
+    """Frequent names from simplified subtitles and summaries. Variants share one spelling."""
+    simple_transcript = _simplify_text(transcript)
+    simple_blob = _simplify_text(blob)
+    found = _names_addressed(f'{simple_transcript}\n{simple_blob}', limit=24)
+    accepted: list[str] = []
+    for name in found:
+        if not _appears_as_name(name, simple_transcript):
             continue
-        if blob and name not in blob:
+        if _cut_from_longer_name(name, simple_transcript) or _relation_style_name(name):
             continue
-        if name not in kept:
-            kept.append(name)
-        if len(kept) >= 8:
-            break
-    return kept
+        if name not in accepted:
+            accepted.append(name)
+    groups: list[list[str]] = []
+    for name in accepted:
+        for group in groups:
+            if any(_same_person(name, other) for other in group):
+                group.append(name)
+                break
+        else:
+            groups.append([name])
+    ranked = []
+    for group in groups:
+        best = max(group, key=lambda item: (simple_transcript.count(item), len(item)))
+        ranked.append(best)
+    ranked.sort(key=lambda item: (-simple_transcript.count(item), item))
+    return ranked[:6]
+
+
+def _usable_description(name: str, piece: str) -> str:
+    """A cut-off clause such as 但荣小姐不认 or 质问龙总 is not a description."""
+    text = _strip_leading_joiners(piece.strip())
+    text = text.lstrip('，, ')
+    if name not in text:
+        return ''
+    extra = re.sub(r'[，,。！？!?\s]', '', text.replace(name, '', 1))
+    if len(text) < 8 or len(extra) < 4:
+        return ''
+    return text[:48]
 
 
 def _description_from_summaries(name: str, summaries: list[str]) -> str:
@@ -1749,10 +1815,9 @@ def _description_from_summaries(name: str, summaries: list[str]) -> str:
         if name not in summary:
             continue
         for clause in re.split(r'[，,。；]', summary):
-            piece = clause.strip()
-            if name in piece and len(piece) >= 4:
-                return piece[:48]
-        return summary.strip('。')[:48]
+            usable = _usable_description(name, clause)
+            if usable:
+                return usable
     return ''
 
 

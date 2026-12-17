@@ -654,7 +654,9 @@ def test_bare_array_checks_match_by_position_and_keep_sentences():
     assert _once_only_fragment('阳意', '阳意问了一句')
     assert not _once_only_fragment('摇摇', '摇摇非要去')
     assert _people_mentioned('容日向姐姐说容日向姐姐还在。', '容日向姐姐说容日向姐姐还在。') == []
-    from backend.services.studio.story_map import _compose_conflict, _names_addressed
+    from backend.services.studio.story_map import (
+        _clean_person_name, _compose_conflict, _description_from_summaries, _names_addressed,
+    )
     noisy = (
         '不知道他说了一句。不知道她又说。刚刚说了两遍。刚刚又说。'
         '好好说了一遍。好好又说。而荣小姐说了话。而荣小姐又问。'
@@ -666,6 +668,22 @@ def test_bare_array_checks_match_by_position_and_keep_sentences():
     assert '个个' not in found and '谢谢' not in found and '家大小姐' not in found
     assert '而荣小姐' not in found
     assert '荣小姐' in found and '荣誉小姐' in found
+    assert _clean_person_name('但荣小姐') == '荣小姐'
+    cast = _people_mentioned(
+        '有人反对，但荣小姐不认。龙总只是被质问。',
+        '荣小姐说她不认。荣小姐又说了一遍。荣誉小姐问了一句。荣誉小姐又问。季总说了。季总又说。容小姐说了。容小姐又问。阿妍说了。阿妍又问。',
+    )
+    assert '但荣小姐' not in cast
+    assert cast[0] in {'荣小姐', '荣誉小姐', '季总', '容小姐', '阿妍'}
+    assert '龙总' not in cast
+    assert set(cast) <= {'荣小姐', '荣誉小姐', '季总', '容小姐', '阿妍'}
+    traditional = '榮小姐說她不認。榮小姐又問了一句。'
+    from_traditional = _people_mentioned('荣小姐不肯认下这个孩子，事情因此变了。', traditional)
+    assert '荣小姐' in from_traditional
+    assert '榮小姐' not in from_traditional
+    assert _description_from_summaries('荣小姐', ['有人反对，但荣小姐不认']) == ''
+    assert _description_from_summaries('龙总', ['质问龙总']) == ''
+    assert _description_from_summaries('荣小姐', ['荣小姐不肯认下这个孩子']) == '荣小姐不肯认下这个孩子'
     conflict = _compose_conflict(
         [
             {'summary': '回应说她才知道这件事，个人也问了一句。', 'start': 0, 'end': 10, 'importance': 0.4},
@@ -676,7 +694,8 @@ def test_bare_array_checks_match_by_position_and_keep_sentences():
         ['不知', '好好', '而荣小姐'],
     )
     assert '不知' not in conflict and '好好' not in conflict and '而荣' not in conflict
-    assert '回应' not in conflict and '才知' not in conflict and '个人' not in conflict
+    assert '回应' not in conflict and '才知' not in conflict
+    assert '拒绝、离开' not in conflict
     assert conflict.endswith('。')
     beats = []
     for index in range(11):
