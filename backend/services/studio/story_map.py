@@ -169,11 +169,28 @@ def _close_truncated_json(text: str) -> str:
     return body
 
 
+def _parse_object_array(text: str) -> list[dict[str, Any]] | None:
+    """A bare JSON array of objects. qwen3 returns verification that way."""
+    stripped = (text or '').lstrip()
+    if not stripped.startswith('['):
+        return None
+    try:
+        value, _end = json.JSONDecoder().raw_decode(stripped)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+        return value
+    return None
+
+
 def _parse_json(raw: str) -> dict[str, Any]:
     text = re.sub(r'<think>[\s\S]*?</think>', '', str(raw or ''), flags=re.IGNORECASE).strip()
     fenced = re.search(r'```(?:json)?\s*([\s\S]*?)```', text)
     if fenced:
         text = fenced.group(1).strip()
+    array = _parse_object_array(text)
+    if array is not None:
+        return {'items': array}
     repaired = _close_truncated_json(text)
     found = list(_iter_json_dicts(repaired))
     if repaired != text:
@@ -910,11 +927,11 @@ def _window_prompt(
         context += f'相邻字幕（不要写进摘要）：上一段末尾「{before}」下一段开头「{after}」\n'
     return (
         '你是剧情编辑。下面是连续的一段字幕，必须整段读完再写，不要只看第一句。\n'
-        'summary 用一两句白话，写这一场发生了什么，以及谁对谁做了什么。\n'
-        '人名必须出现在这一段字幕里。不要按顺序逐句复述。\n'
+        '找出这一段里发生的事：谁对谁做了什么，为什么，结果是什么。\n'
+        'summary 只用一两句白话，写字幕里能直接看出来的事。谁做了什么要写清楚。\n'
         '不要把威胁、计划或愿望写成已经发生的事。不要补充字幕里没有的事。\n'
-        '说不清是谁时，只写动作，不要猜测谁是谁的亲属。动机没说就不要编。\n'
-        '不要把数字或选项（如 2B）当成人物。不要把字幕原句用句号串起来，不要只抄其中一行。\n'
+        '动机如果字幕没说，写不确定，不要编造。不要把数字或选项（如 2B）当成人物。\n'
+        '不要把字幕原句用句号串起来，不要只抄其中一行。\n'
         f'可以参考的人名：{people}。\n'
         f'{context}'
         'key_quote 从本段字幕里抄一句有信息的原话，不要带时间标记。\n'
@@ -936,11 +953,11 @@ def _synth_prompt(beats: list[dict[str, Any]], *, simplified: bool = False) -> s
     body = '\n'.join(lines)
     return (
         '根据这些按时间排列的段落摘要，写全片概览。不要输出因果关系以外的拍点列表。\n'
-        '每一句都必须能在某条摘要里找到依据。不要补充摘要里没有的事，不要把威胁写成既成事实。\n'
-        'logline 用 2 到 3 句，按时间写开头、中段的发展、后段的发展。\n'
-        'core_conflict 一句，只写摘要里反复出现的主要冲突。\n'
-        '人物最多 8 个。name 必须是摘要里的人名，不要写姐姐、妹妹这种关系词，也不要写季家、荣家这种家名。\n'
-        'description 只复述摘要里已经写明的事。同一人的不同写法用出现最多的那一种。links 可以省略。\n'
+        'logline 用 2 到 3 句连贯的话，按时间写开头、主要发展和后段，不要只写开头，不要逐段照抄。\n'
+        'core_conflict 一句，写谁和谁对立、争的是什么。不要把威胁、计划或愿望写成已经发生的事。\n'
+        '人物最多 8 个，name 必须是人名。description 写这个人是谁，不要照抄某一段摘要。\n'
+        '不要写姐姐、妹妹这种关系词，也不要写季家、荣家或荣家姐姐这种称呼。\n'
+        '关系只有在多段摘要里反复出现时才写。同一人的不同写法用出现最多的那一种。links 可以省略。\n'
         + ('全部用简体中文，不要写繁体。\n' if simplified else '')
         + '只返回 JSON：{"logline":"...","core_conflict":"...","characters":[{"name":"...","description":"..."}]}\n\n'
         f'拍点：\n{body}'
@@ -1056,9 +1073,22 @@ def _compose_logline(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
 
 
 def _compose_conflict(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
-    """Do not present one beat as the conflict. An empty conflict means it was not established."""
-    del beats, row_lines
-    return ''
+    """One sentence from the beat that shows the opposition, when the model conflict was dropped."""
+    real = _real_beats(beats, row_lines)
+    if not real:
+        return ''
+    pick = max(
+        real,
+        key=lambda beat: (
+            _turn_signal(str(beat.get('summary') or '')),
+            1 if beat.get('role') in ('turn', 'climax') else 0,
+            float(beat.get('importance') or 0),
+        ),
+    )
+    summary = str(pick.get('summary') or '').strip('。')
+    if not summary:
+        return ''
+    return f'主要的冲突是：{summary}'[:200]
 
 
 _NAME_STOP = frozenset({
@@ -1263,18 +1293,25 @@ def _refresh_copied_summaries(
 
 
 def _same_person(left: str, right: str) -> bool:
-    """荣小姐 / 荣誉小姐 / 容小姐 are one person. Unrelated titles are left alone."""
+    """荣小姐 / 荣誉小姐 / 容小姐 are one person. 荣愿姐姐 is not 荣小姐."""
 
     def stem(name: str) -> str:
-        return re.sub(r'(小姐|先生|姐姐|哥哥)$', '', name)
+        return re.sub(r'(小姐|先生)$', '', name)
 
+    kinship = ('姐姐', '妹妹', '哥哥', '弟弟')
+    if left.endswith(kinship) or right.endswith(kinship):
+        return left == right
     a, b = stem(left), stem(right)
     if not a or not b:
         return False
+    titles = ('小姐', '先生')
+    left_title = left.endswith(titles)
+    right_title = right.endswith(titles)
+    if left_title != right_title:
+        return False
     if a == b or a.startswith(b) or b.startswith(a):
         return True
-    titles = ('小姐', '先生', '姐姐', '哥哥')
-    if left.endswith(titles) and right.endswith(titles) and len(a) == len(b) and len(a) <= 2:
+    if left_title and right_title and len(a) == len(b) and len(a) <= 2:
         return sum(char_a != char_b for char_a, char_b in zip(a, b)) == 1
     return False
 
@@ -1312,54 +1349,57 @@ def _relationship_repeated(word: str, summaries: list[str]) -> bool:
     return sum(1 for text in summaries if word in text) >= 2
 
 
-def _overview_pieces(text: str) -> list[str]:
-    pieces: list[str] = []
-    for clause in re.split(r'[。！？；]', text or ''):
-        bits = [bit.strip(' ，,') for bit in re.split(r'[，,]', clause) if bit.strip(' ，,')]
-        pieces.extend(bits)
-    return pieces
+def _relation_blocked(clause: str, summaries: list[str]) -> bool:
+    """Drop a relationship the beat summaries never mention. One real mention is enough."""
+    return any(word in clause and not any(word in summary for summary in summaries) for word in _RELATION_WORDS)
 
 
-def _clause_supported(clause: str, summaries: list[str]) -> bool:
-    """A claim stays when one beat summary already says most of the same thing."""
-    grams = _content_bigrams(clause)
-    if len(grams) < 2:
-        return False
-    for summary in summaries:
-        shared = grams & _content_bigrams(summary)
-        if len(shared) >= 2 and len(shared) / len(grams) >= 0.45:
+def _sentences(text: str) -> list[str]:
+    return [part.strip() for part in re.split(r'[。！？；]+', text or '') if part.strip()]
+
+
+def _foreign_run(sentence: str, pool: set[str]) -> bool:
+    """Three content pairs in a row that no beat summary contains, such as 血缘秘密."""
+    compact = _compact(sentence)
+    run = 0
+    for index in range(len(compact) - 1):
+        gram = compact[index:index + 2]
+        if gram in pool or gram in _SUPPORT_STOP or not all('\u4e00' <= char <= '\u9fff' for char in gram):
+            run = 0
+            continue
+        run += 1
+        if run >= 3:
             return True
     return False
 
 
-def _relation_blocked(clause: str, summaries: list[str]) -> bool:
-    return any(word in clause and not _relationship_repeated(word, summaries) for word in _RELATION_WORDS)
+def _supported_by_summaries(sentence: str, summaries: list[str]) -> bool:
+    """A whole sentence stays when its words are already in the beat summaries."""
+    grams = _content_bigrams(sentence)
+    if len(grams) < 2:
+        return False
+    pool: set[str] = set()
+    for summary in summaries:
+        pool |= _content_bigrams(summary)
+    if _foreign_run(sentence, pool):
+        return False
+    shared = grams & pool
+    return len(shared) >= 2 and len(shared) / len(grams) >= 0.4
+
+
+def _clause_supported(clause: str, summaries: list[str]) -> bool:
+    return _supported_by_summaries(clause, summaries)
 
 
 def _ground_overview(text: str, summaries: list[str], limit: int) -> str:
+    """Keep or drop whole sentences. Commas inside a sentence stay commas."""
     kept = [
-        piece for piece in _overview_pieces(text)
-        if not _relation_blocked(piece, summaries) and _clause_supported(piece, summaries)
+        sentence.strip('。') for sentence in _sentences(text)
+        if not _relation_blocked(sentence, summaries) and _supported_by_summaries(sentence, summaries)
     ]
+    if not kept:
+        return ''
     return '。'.join(kept)[:limit]
-
-
-def _summary_reflected(summary: str, text: str) -> bool:
-    """The overview has to carry this beat, not merely share one word with it."""
-    grams = _content_bigrams(summary)
-    if len(grams) < 2:
-        return True
-    shared = grams & _content_bigrams(text)
-    return len(shared) >= 2 and len(shared) / len(grams) >= 0.45
-
-
-def _covers_arc(text: str, beats: list[dict[str, Any]]) -> bool:
-    real = [str(beat.get('summary') or '') for beat in beats if beat.get('summary') not in ('', _FAILED_SUMMARY)]
-    if not text or not real:
-        return False
-    if len(real) < 3:
-        return all(_summary_reflected(summary, text) for summary in real)
-    return _summary_reflected(real[0], text) and _summary_reflected(real[-1], text)
 
 
 def _canonical_map(text: str, names: list[str]) -> dict[str, str]:
@@ -1394,12 +1434,53 @@ def _canonical_map(text: str, names: list[str]) -> dict[str, str]:
     return mapping
 
 
+_KINSHIP_TAIL = ('姐姐', '妹妹', '哥哥', '弟弟')
+
+
 def _apply_spelling(text: str, mapping: dict[str, str]) -> str:
-    for variant in sorted(mapping, key=len, reverse=True):
-        canon = mapping[variant]
-        if variant and canon and variant != canon and variant in text:
-            text = text.replace(variant, canon)
-    return text
+    """Replace a whole name. 荣愿姐姐 stays a different person from 荣小姐."""
+    if not text or not mapping:
+        return text
+    pieces = re.split(r'([。！？；])', text)
+    rewritten: list[str] = []
+    for piece in pieces:
+        if piece in '。！？；':
+            rewritten.append(piece)
+            continue
+        for variant in sorted(mapping, key=len, reverse=True):
+            canon = mapping[variant]
+            if not variant or not canon or variant == canon or variant not in piece:
+                continue
+
+            def replace(match: re.Match[str], variant: str = variant, canon: str = canon, source: str = piece) -> str:
+                end = match.end()
+                if source[end:end + 2] in _KINSHIP_TAIL:
+                    return match.group(0)
+                return canon
+
+            piece = re.sub(re.escape(variant), replace, piece)
+        rewritten.append(piece)
+    return ''.join(rewritten)
+
+
+def _better_prompt(batch: list[dict[str, Any]]) -> str:
+    blocks = []
+    for item in batch:
+        spoken = '\n'.join(item['lines'])
+        blocks.append(f"[{item['key']}]\n对白：\n{spoken}\n原摘要：{item['summary']}\n改写：{item['rewrite']}")
+    return (
+        '判断每一段里，改写是否比原摘要更符合对白。\n'
+        '更符合指：谁做了什么没有说反，没有把威胁、计划或愿望写成已经发生，没有写出对白里没有的事。\n'
+        '只返回 JSON 数组：[{"id":"w0","better":"rewrite"}]\n\n'
+        + '\n\n'.join(blocks)
+    )
+
+
+def _rewrite_is_better(verdict: dict[str, Any] | None) -> bool:
+    if not verdict:
+        return False
+    choice = str(verdict.get('better') or verdict.get('choice') or '').strip().lower()
+    return choice in {'rewrite', '改写', 'new', 'b', 'second'}
 
 
 def _verify_prompt(batch: list[dict[str, Any]]) -> str:
@@ -1416,15 +1497,24 @@ def _verify_prompt(batch: list[dict[str, Any]]) -> str:
     )
 
 
-def _verify_items(parsed: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _ordered_items(parsed: dict[str, Any]) -> list[dict[str, Any]]:
     raw = parsed.get('items') if isinstance(parsed, dict) else None
-    if not isinstance(raw, list):
-        raw = [parsed] if isinstance(parsed, dict) and 'ok' in parsed else []
-    found: dict[str, dict[str, Any]] = {}
-    for item in raw:
-        if isinstance(item, dict) and 'ok' in item:
-            found[str(item.get('id') or '')] = item
-    return found
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if isinstance(parsed, dict) and ('ok' in parsed or 'better' in parsed):
+        return [parsed]
+    return []
+
+
+def _match_checks(chunk: list[dict[str, Any]], parsed: dict[str, Any]) -> list[dict[str, Any] | None]:
+    """Use ids when they line up. A batch renumbered from w0 is matched by position."""
+    ordered = _ordered_items(parsed)
+    keys = [str(item['key']) for item in chunk]
+    ids = [str(item.get('id') or '') for item in ordered]
+    by_id = {item_id: item for item_id, item in zip(ids, ordered) if item_id}
+    if ids and len(ids) == len(set(ids)) and set(ids) <= set(keys):
+        return [by_id.get(key) for key in keys]
+    return [ordered[index] if index < len(ordered) else None for index in range(len(chunk))]
 
 
 def _ok_flag(value: Any) -> bool:
@@ -1434,7 +1524,7 @@ def _ok_flag(value: Any) -> bool:
 
 
 def _verify_summaries(doc, spans: list[tuple[int, int]], beats: list[dict[str, Any]], caller: Llm) -> list[dict[str, Any]]:
-    """Ask once whether each summary matches its lines. A bad one is rewritten only if the rewrite also matches."""
+    """Check each summary. A rewrite replaces it only when a second check prefers the rewrite."""
     checked = [dict(beat) for beat in beats]
     batch: list[dict[str, Any]] = []
     for index, beat in enumerate(checked):
@@ -1454,32 +1544,45 @@ def _verify_summaries(doc, spans: list[tuple[int, int]], beats: list[dict[str, A
         except Exception as exc:  # noqa: BLE001 - an unanswered check keeps the summary
             logger.info('story map verify skipped (%s)', type(exc).__name__)
             continue
-        updates = _verify_items(parsed)
-        for item in chunk:
-            verdict = updates.get(item['key'])
+        verdicts = _match_checks(chunk, parsed)
+        candidates: list[dict[str, Any]] = []
+        for item, verdict in zip(chunk, verdicts):
             if verdict is None or 'ok' not in verdict or _ok_flag(verdict.get('ok')):
                 continue
             rewrite = str(verdict.get('rewrite') or '').strip()
-            if rewrite and _window_summary_ok(rewrite, item['lines'], item['lines']):
-                checked[item['index']]['summary'] = rewrite[:240]
+            if not rewrite or not _window_summary_ok(rewrite, item['lines'], item['lines']):
+                continue
+            candidates.append({**item, 'rewrite': rewrite})
+        if not candidates:
+            continue
+        try:
+            compared = _call_json(caller, _better_prompt(candidates), required='verify')
+        except Exception as exc:  # noqa: BLE001
+            logger.info('story map rewrite check skipped (%s)', type(exc).__name__)
+            continue
+        choices = _match_checks(candidates, compared)
+        for item, choice in zip(candidates, choices):
+            if _rewrite_is_better(choice):
+                checked[item['index']]['summary'] = item['rewrite'][:240]
     return checked
 
 
-_PREMISE_CUES = ('魂穿', '穿越', '重生', '穿到', '醒来')
+_PREMISE_CUES = ('魂穿', '穿越', '重生', '穿到', '醒来', '太奶', '还活', '身份')
+_FUNCTION_NEXT = frozenset('的了着过说问道叫把被让在向给和与就都也还又会要去来到是我你他她它')
 
 
-def _highlight_cap(beats: list[dict[str, Any]]) -> int:
-    """A ceiling, not a quota. A short film stays under six; a long one under ten."""
+def _highlight_target(beats: list[dict[str, Any]]) -> int:
+    """About six moments under 25 minutes, six to eight after that."""
     if len(beats) <= 1:
         return len(beats)
     end = float(beats[-1].get('end', beats[-1]['start']))
     span = end - float(beats[0]['start'])
-    cap = 6 if span < 25 * 60 else 8
-    return max(1, min(cap, len(beats) - 1))
+    target = 6 if span < 25 * 60 else 8
+    return max(1, min(target, len(beats) - 1))
 
 
 def _key_score(beat: dict[str, Any]) -> float:
-    """Plot turns outrank a high importance number on an ordinary scene."""
+    """Reveals, conflicts and decisions outrank a high number on an ordinary scene."""
     summary = str(beat.get('summary') or '')
     if not summary or summary == _FAILED_SUMMARY:
         return 0.0
@@ -1491,64 +1594,110 @@ def _key_score(beat: dict[str, Any]) -> float:
         score += 3
     elif role == 'resolution':
         score += 1
-    score += float(beat.get('importance') or 0)
-    if summary.count('，') + summary.count(',') >= 3:
-        score -= 4
+    score += min(float(beat.get('importance') or 0), 0.3)
     return score
 
 
-def _opening_qualifies(beat: dict[str, Any]) -> bool:
+def _muddled(beat: dict[str, Any]) -> bool:
+    """A line-by-line retelling is not a key point, even if it mentions a quarrel."""
     summary = str(beat.get('summary') or '')
-    if not summary or summary == _FAILED_SUMMARY:
-        return False
-    if any(word in summary for word in _PREMISE_CUES):
+    commas = summary.count('，') + summary.count(',')
+    if commas >= 3:
         return True
-    return str(beat.get('role') or '') == 'hook' and _key_score(beat) >= 2
-
-
-def _ending_qualifies(beat: dict[str, Any]) -> bool:
-    summary = str(beat.get('summary') or '')
-    if str(beat.get('role') or '') != 'resolution' or not summary or summary == _FAILED_SUMMARY:
-        return False
-    return _turn_signal(summary) > 0 or float(beat.get('importance') or 0) >= 0.6
+    return commas >= 2 and _turn_signal(summary) == 0 and not any(word in summary for word in _PREMISE_CUES)
 
 
 def _pick_highlights(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Key turns, the opening premise, and a real ending. Not one beat per time slice."""
+    """Opening, ending, and the turns between them. Muddled beats stay out."""
     if not beats:
         return []
     if len(beats) == 1:
         return list(beats)
-    cap = _highlight_cap(beats)
-
-    def clearer_neighbor(index: int) -> bool:
-        mine = _key_score(beats[index])
-        for other in (index - 1, index + 1):
-            if 0 <= other < len(beats) and _key_score(beats[other]) > mine:
-                return True
-        return False
-
+    target = _highlight_target(beats)
     picked: list[int] = []
 
     def adjacent(index: int) -> bool:
         return any(abs(index - chosen) <= 1 for chosen in picked)
 
-    if _opening_qualifies(beats[0]) and not clearer_neighbor(0):
-        picked.append(0)
-    last = len(beats) - 1
-    if last != 0 and _ending_qualifies(beats[last]) and not adjacent(last) and not clearer_neighbor(last):
-        picked.append(last)
-    order = sorted(range(len(beats)), key=lambda index: (-_key_score(beats[index]), float(beats[index]['start'])))
-    for index in order:
-        if len(picked) >= cap:
-            break
-        if index in picked or adjacent(index) or clearer_neighbor(index):
-            continue
-        if _key_score(beats[index]) < 2:
-            continue
+    def add(index: int) -> bool:
+        summary = str(beats[index].get('summary') or '')
+        if index in picked or not summary or summary == _FAILED_SUMMARY or _muddled(beats[index]) or adjacent(index):
+            return False
         picked.append(index)
+        return True
+
+    ranked = sorted(range(len(beats)), key=lambda index: (-_key_score(beats[index]), float(beats[index]['start'])))
+    for index in ranked:
+        if len(picked) >= target:
+            break
+        if _key_score(beats[index]) < 2:
+            break
+        add(index)
+    for bookend in (0, len(beats) - 1):
+        if bookend in picked or _muddled(beats[bookend]) or str(beats[bookend].get('summary') or '') in ('', _FAILED_SUMMARY):
+            continue
+        blockers = [chosen for chosen in picked if abs(chosen - bookend) <= 1]
+        if not blockers:
+            picked.append(bookend)
+            continue
+        if all(_key_score(beats[chosen]) < _key_score(beats[bookend]) for chosen in blockers):
+            for chosen in blockers:
+                picked.remove(chosen)
+            picked.append(bookend)
+    while len(picked) < target:
+        candidates = [
+            index for index in range(len(beats))
+            if index not in picked and not _muddled(beats[index]) and not adjacent(index)
+            and str(beats[index].get('summary') or '') not in ('', _FAILED_SUMMARY)
+        ]
+        if not candidates:
+            break
+        def fill_key(index: int) -> tuple[float, float]:
+            gap = min(
+                (abs(float(beats[index]['start']) - float(beats[chosen]['start'])) for chosen in picked),
+                default=0.0,
+            )
+            return (_key_score(beats[index]), gap)
+        picked.append(max(candidates, key=fill_key))
     picked.sort()
-    return [beats[index] for index in picked]
+    return [beats[index] for index in picked[:target]]
+
+
+def _cut_from_longer_name(name: str, text: str) -> bool:
+    """季顺 is cut from 季顺英. 容日向 is cut from 容日向姐姐. 荣小姐说 is a whole name."""
+    if len(name) < 2 or not text or name not in text:
+        return False
+    if len(name) == 2 and name[0] == name[1]:
+        return False
+    for suffix in ('小姐', '先生', '姐姐', '哥哥', '妹妹', '弟弟'):
+        if not name.endswith(suffix) and (name + suffix) in text:
+            return True
+    for match in re.finditer(re.escape(name) + r'([\u4e00-\u9fff])', text):
+        extra = match.group(1)
+        if extra in _FUNCTION_NEXT:
+            continue
+        end = match.end()
+        nxt = text[end] if end < len(text) else ''
+        if nxt and '\u4e00' <= nxt <= '\u9fff' and nxt not in _FUNCTION_NEXT:
+            continue
+        return True
+    return False
+
+
+def _relation_style_name(name: str) -> bool:
+    """荣家姐姐 is a household label, not a person."""
+    token = (name or '').strip()
+    return bool(re.search(r'家(?:姐姐|妹妹|哥哥|弟弟|小姐|先生)$', token))
+
+
+def _pasted_description(description: str, summaries: list[str]) -> bool:
+    text = (description or '').strip()
+    if len(text) < 12:
+        return False
+    for summary in summaries:
+        if text in summary or summary in text or _near_duplicate(text, summary):
+            return True
+    return False
 
 
 def build_story_map(
@@ -1632,12 +1781,16 @@ def build_story_map(
     grounded_people: list[dict[str, str]] = []
     for person in characters:
         person['name'] = _apply_spelling(_simplify_text(person['name']), spelling)
-        if not _keep_character(person['name']):
+        if not _keep_character(person['name']) or _relation_style_name(person['name']) or _cut_from_longer_name(person['name'], transcript):
             continue
         if summaries and not any(person['name'] in text for text in summaries):
             continue
         description = _apply_spelling(_simplify_text(person.get('description') or ''), spelling)
-        if description and (_relation_blocked(description, summaries) or not _clause_supported(description, summaries)):
+        if description and (
+            _relation_blocked(description, summaries)
+            or _pasted_description(description, summaries)
+            or not _clause_supported(description, summaries)
+        ):
             description = ''
         person['description'] = description
         grounded_people.append(person)
@@ -1650,7 +1803,7 @@ def build_story_map(
         logline = ''
     else:
         logline = _ground_overview(logline, summaries, 300)
-    if not logline or not _covers_arc(logline, collected):
+    if not logline:
         logline = _compose_logline(collected, row_lines) or '整段对白没有整理成剧情摘要。'
     if not _summary_ok(core_conflict, row_lines):
         core_conflict = ''

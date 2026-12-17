@@ -263,8 +263,8 @@ def test_story_map_prompt_asks_for_events_and_simplified_chinese():
     prompt = _window_prompt(doc, 0, len(doc.rows) - 1, simplified=True)
     assert '谁对谁做了什么' in prompt
     assert '简体中文' in prompt
-    assert '不要按顺序逐句复述' in prompt
-    assert '威胁' in prompt
+    assert '威胁、计划或愿望' in prompt
+    assert '不要补充字幕里没有的事' in prompt
     assert '宁缺毋滥' not in prompt
     assert '上一段摘要' not in prompt
 
@@ -466,9 +466,11 @@ def test_truncated_overview_keeps_logline_and_names_stay_people():
         })
     spread = _pick_highlights(long)
     spread_ids = [beat['id'] for beat in spread]
-    assert spread_ids == ['b10']
-    assert 'b1' not in spread_ids
+    assert 6 <= len(spread_ids) <= 8
+    assert 'b1' in spread_ids and 'b10' in spread_ids and 'b12' in spread_ids
+    assert len(spread_ids) < len(long)
     assert [beat['start'] for beat in spread] == sorted(beat['start'] for beat in spread)
+    assert all(abs(int(left[1:]) - int(right[1:])) > 1 for left, right in zip(spread_ids, spread_ids[1:]))
 
 
 def test_copied_summary_is_replaced_or_dropped_and_names_stay_people():
@@ -561,8 +563,9 @@ def test_copied_summary_is_replaced_or_dropped_and_names_stay_people():
     assert '姐姐' not in (story.core_conflict or '')
     assert '继承人' not in (story.core_conflict or '')
     assert '数学' in story.logline
-    assert '头发' in story.logline or '剪刀' in story.logline
+    assert '理发' in story.logline or '头发' in story.logline or '剪刀' in story.logline
     assert '抽烟' in story.logline or '文学' in story.logline
+    assert '，' in story.logline
 
 
 def test_verification_rewrites_a_threat_and_keeps_a_usable_summary():
@@ -575,11 +578,10 @@ def test_verification_rewrites_a_threat_and_keeps_a_usable_summary():
     entries = [{'start': start, 'end': end, 'text': text} for start, end, text in rows]
 
     def llm(prompt: str) -> str:
+        if '改写是否比原摘要' in prompt:
+            return '[{"id":"w0","better":"rewrite"}]'
         if '核对' in prompt:
-            return json.dumps({'items': [
-                {'id': 'w0', 'ok': False, 'rewrite': '父亲威胁要把女儿送回乡下，这件事还没有发生。'},
-                {'id': 'w1', 'ok': False, 'rewrite': ''},
-            ]}, ensure_ascii=False)
+            return '[{"id":"w0","ok":false,"rewrite":"父亲威胁要把女儿送回乡下，这件事还没有发生。"},{"id":"w1","ok":true,"rewrite":""}]'
         if '因果关系' in prompt:
             return json.dumps({
                 'logline': '父亲把女儿送回了乡下，后来又发生了血缘秘密。',
@@ -614,7 +616,37 @@ def test_verification_rewrites_a_threat_and_keeps_a_usable_summary():
     assert '季家' not in names
     assert '啊啊' not in names
     assert '继承人' not in (story.core_conflict or '')
+    assert story.core_conflict
     assert '血缘' not in story.logline
+
+
+def test_bare_array_checks_match_by_position_and_keep_sentences():
+    from backend.services.studio.story_map import (
+        _apply_spelling, _cut_from_longer_name, _ground_overview, _match_checks, _parse_json, _relation_style_name,
+        _same_person,
+    )
+    parsed = _parse_json(
+        '[{"id":"w0","ok":false,"rewrite":"父亲只是在威胁"},{"id":"w1","ok":true,"rewrite":""}]'
+    )
+    assert [item['id'] for item in parsed['items']] == ['w0', 'w1']
+    chunk = [{'key': 'w8'}, {'key': 'w9'}]
+    matched = _match_checks(chunk, parsed)
+    assert matched[0]['rewrite'] == '父亲只是在威胁'
+    assert matched[1]['ok'] is True
+    renumbered = _parse_json('[{"id":"w0","ok":false,"rewrite":"第一段"},{"id":"w0","ok":false,"rewrite":"第二段"}]')
+    by_place = _match_checks([{'key': 'w4'}, {'key': 'w5'}], renumbered)
+    assert [item['rewrite'] for item in by_place] == ['第一段', '第二段']
+    sentence = '容日向向姐姐讲述自己魂穿的事，经历了母亲去世后的漂泊，现在试图让姐姐品尝红酒。'
+    grounded = _ground_overview(sentence, [sentence], 300)
+    assert '，' in grounded
+    assert grounded.count('。') == 0
+    assert _same_person('荣愿', '荣小姐') is False
+    assert _same_person('荣小姐', '荣誉小姐') is True
+    assert _apply_spelling('荣愿称她为荣愿姐姐', {'荣愿': '荣小姐'}) == '荣小姐称她为荣愿姐姐'
+    assert _cut_from_longer_name('季顺', '季顺英是我儿子')
+    assert _cut_from_longer_name('容日向', '容日向姐姐说了这句话')
+    assert not _cut_from_longer_name('荣小姐', '荣小姐说她知道了')
+    assert _relation_style_name('荣家姐姐')
 
 
 def test_highlights_follow_turns_not_time_slices():
