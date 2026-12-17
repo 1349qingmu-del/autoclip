@@ -59,6 +59,7 @@ export interface StoryMap {
   run_id?: string
   source?: 'llm' | 'transcript' | ''
   logline: string
+  core_conflict?: string
   characters: StoryCharacter[]
   beats: StoryBeat[]
   highlights: string[]

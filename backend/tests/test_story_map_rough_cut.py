@@ -187,6 +187,54 @@ def test_story_map_prompt_asks_for_events_and_simplified_chinese():
     assert '宁缺毋滥' not in prompt
 
 
+def test_long_story_map_chunks_retries_json_and_drops_subtitle_fragments():
+    import re
+    rows = []
+    clock = 0.0
+    for index in range(320):
+        text = f'第{index}句对白，人物做了一件具体的事。' if index % 50 == 0 else f'终于笑笑{index}'
+        rows.append({'start': clock, 'end': clock + 1.1, 'text': text})
+        clock += 1.3
+    calls = {'n': 0, 'bad': True}
+
+    def llm(prompt: str) -> str:
+        calls['n'] += 1
+        if '核心冲突' in prompt or '因果关系' in prompt:
+            return json.dumps({
+                'logline': '人物把一件件具体的事做完，旁人一直在笑。',
+                'core_conflict': '有人想用笑声把事情盖过去。',
+                'characters': [{'name': '人物', 'description': '一路把事情做完的人'}],
+            }, ensure_ascii=False)
+        if calls['bad']:
+            calls['bad'] = False
+            return '这不是 JSON'
+        match = re.search(r'(第\d+句对白，人物做了一件具体的事。?)', prompt)
+        if not match:
+            return '{"beats":[]}'
+        quote = match.group(1)
+        short = re.search(r'(终于笑笑\d+)', prompt)
+        return json.dumps({'beats': [{
+            'summary': short.group(1) if short else '终于笑笑',
+            'key_quote': '祭聖英是我兒子',
+            'start_quote': quote,
+            'end_quote': quote,
+            'role': 'rising',
+            'importance': 0.8,
+            'highlights': ['衝突'],
+        }]}, ensure_ascii=False)
+
+    story = build_story_map(rows, llm=llm, language='zh')
+    assert calls['n'] >= 4
+    assert story.source == 'llm'
+    assert story.core_conflict
+    assert '聖' not in story.beats[0].key_quote and '兒' not in story.beats[0].key_quote
+    assert '儿子' in story.beats[0].key_quote
+    assert '冲突' in ' '.join(story.beats[0].highlights)
+    assert all(not re.fullmatch(r'终于笑笑\d*', beat.summary) for beat in story.beats)
+    assert all(len(re.sub(r'\s+', '', beat.summary)) > 6 for beat in story.beats)
+    assert story.beats == sorted(story.beats, key=lambda beat: beat.start)
+
+
 def test_empty_transcript_is_refused():
     from backend.core.failure_codes import UserFacingError
     with pytest.raises(UserFacingError):

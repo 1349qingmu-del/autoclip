@@ -75,6 +75,7 @@ class StoryMap(BaseModel):
     run_id: str = ''
     source: Literal['llm', 'transcript', ''] = ''
     logline: str = Field(default='', max_length=300)
+    core_conflict: str = Field(default='', max_length=200)
     characters: list[StoryCharacter] = Field(default_factory=list, max_length=8)
     beats: list[StoryBeat] = Field(default_factory=list, max_length=80)
     highlights: list[str] = Field(default_factory=list, max_length=12)
@@ -204,6 +205,43 @@ def first_spoken_event(text: str, limit: int = 80) -> str:
     return ''
 
 
+def _compact(text: str) -> str:
+    return re.sub(r'\s+', '', text or '')
+
+
+def _is_raw_fragment(summary: str, lines: list[str]) -> bool:
+    """A 3–6 character copy of one subtitle, not a sentence an editor can read."""
+    text = _compact(summary)
+    if not text or len(text) <= 3:
+        return True
+    # A short subtitle copied verbatim, including a 7-character cue like 终于笑笑148.
+    if len(text) <= 8 and any(_compact(line) == text for line in lines):
+        return True
+    return False
+
+
+def _readable_excerpt(lines: list[str], *, limit: int = 80) -> str:
+    """Join several cues into one readable note. Never return a 4-character scrap."""
+    parts = [str(line or '').strip() for line in lines if str(line or '').strip()]
+    chosen: list[str] = []
+    total = 0
+    for part in parts:
+        if len(_compact(part)) <= 1:
+            continue
+        chosen.append(part)
+        total += len(_compact(part))
+        if total >= 16 and len(chosen) >= 2:
+            break
+        if len(chosen) >= 3 or total >= 36:
+            break
+    text = '。'.join(chosen).strip('。')
+    if len(_compact(text)) < 8:
+        text = '。'.join(parts[:4]).strip('。')
+    if len(_compact(text)) < 8:
+        text = (text + '。这一段要连着前后对白看').strip('。')
+    return text[:limit]
+
+
 def _simplify_text(text: str) -> str:
     from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
     return to_simplified_zh(text or '')
@@ -286,11 +324,11 @@ def _ground_window(doc, first: int, last: int, raw_beats: Any, *, simplified: bo
         summary = _clip(raw.get('summary') or key_quote or start_quote, 240)
         if not summary:
             continue
-        spoken = ' '.join(doc.rows[index].text for index in range(start_row, end_row + 1))
-        if looks_like_plot_label(summary):
-            event = first_spoken_event(spoken) or first_spoken_event(key_quote)
-            if event:
-                summary = event[:240]
+        window_lines = [doc.rows[index].text for index in range(first, last + 1)]
+        spoken_lines = [doc.rows[index].text.strip() for index in range(start_row, end_row + 1) if doc.rows[index].text.strip()]
+        if looks_like_plot_label(summary) or _is_raw_fragment(summary, window_lines):
+            wider = _context_lines(doc, start_row, end_row, first, last)
+            summary = _readable_excerpt(wider or spoken_lines, limit=240) or summary
         grounded.append({
             'role': role,
             'summary': summary,
@@ -305,6 +343,22 @@ def _ground_window(doc, first: int, last: int, raw_beats: Any, *, simplified: bo
             'caused_by': [],
         })
     return grounded
+
+
+def _context_lines(doc, start_row: int, end_row: int, first: int, last: int) -> list[str]:
+    lo, hi = start_row, end_row
+
+    def lines() -> list[str]:
+        return [doc.rows[index].text.strip() for index in range(lo, hi + 1) if doc.rows[index].text.strip()]
+
+    while sum(len(_compact(line)) for line in lines()) < 16 and (lo > first or hi < last):
+        if lo > first:
+            lo -= 1
+        if hi < last and sum(len(_compact(line)) for line in lines()) < 16:
+            hi += 1
+        if lo == first and hi == last:
+            break
+    return lines()
 
 
 def _dedupe(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -385,7 +439,8 @@ def _fallback_beats(doc) -> list[dict[str, Any]]:
         if end - start < 0.8:
             end = start + 0.8
         text = ' '.join(getattr(turn, 'text', '') for turn in chunk).strip()
-        summary = text[:80] or f'段落 {index + 1}'
+        pieces = [part.strip() for part in re.split(r'[。！？!?\s]+', text) if part.strip()]
+        summary = _readable_excerpt(pieces or [text], limit=80) if _is_raw_fragment(text[:12], pieces) or len(_compact(text)) <= 6 else (text[:80] or f'段落 {index + 1}')
         pos = index / max(total - 1, 1)
         if index == 0:
             role = 'setup'
@@ -479,8 +534,8 @@ def _beat_from_rows(doc, start_row: int, end_row: int, *, role: str, importance:
     end = float(doc.rows[end_row].end)
     if end - start < 0.8:
         return None
-    spoken = ' '.join(doc.rows[index].text.strip() for index in range(start_row, end_row + 1) if doc.rows[index].text.strip())
-    event = first_spoken_event(spoken, 240)
+    spoken_lines = [doc.rows[index].text.strip() for index in range(start_row, end_row + 1) if doc.rows[index].text.strip()]
+    event = _readable_excerpt(spoken_lines, limit=240)
     if not event:
         return None
     quote = doc.rows[start_row].text.strip()[:120] or event[:120]
@@ -529,7 +584,8 @@ def _window_prompt(doc, first: int, last: int, *, simplified: bool = False) -> s
     return (
         '你是剧情编辑。下面是视频字幕，每行是「行号|时间|文本」。\n'
         '找出这一窗里发生的事：谁对谁做了什么，为什么，结果是什么。\n'
-        'summary 写成一句能讲给人听的话，里面要有人或具体动作。'
+        'summary 写成一句能讲给人听的话，说明谁做了什么、发生了什么变化，至少十个字。'
+        '不要只抄三四字的字幕碎片。'
         '不要写「揭示」「展现」「推动」「暗示」「引发冲突」「埋下伏笔」这种评论。\n'
         '人物用字幕里的名字，不要改称主角或角色。\n'
         '如果这一窗靠近开头，第一拍必须是开场处境，谁在哪、刚发生了什么，不要跳过。\n'
@@ -552,11 +608,12 @@ def _synth_prompt(beats: list[dict[str, Any]], *, simplified: bool = False) -> s
         )
     body = '\n'.join(lines)
     return (
-        '根据这些已经对齐到字幕的情节拍点，写一句 logline，列出主要人物，并用拍点 id 标出因果关系。\n'
+        '根据这些已经对齐到字幕的情节拍点，写一句 logline，用一句话写出核心冲突，列出主要人物和关系，并用拍点 id 标出因果关系。\n'
         '人物用字幕里的名字，不要写成主角或角色。logline 讲谁做了什么，不要写成评论。\n'
-        + ('logline 和人物用简体中文，不要写繁体。\n' if simplified else '')
+        'description 写这个人和谁是什么关系、在故事里起什么作用。\n'
+        + ('logline、冲突和人物用简体中文，不要写繁体。\n' if simplified else '')
         + '不要发明新的拍点，不要输出时间戳。caused_by 和 cause_of 只能使用下面出现过的 id。\n'
-        '只返回 JSON：{"logline":"...","characters":[{"name":"...","description":"..."}],'
+        '只返回 JSON：{"logline":"...","core_conflict":"...","characters":[{"name":"...","description":"..."}],'
         '"links":[{"id":"b1","caused_by":[],"cause_of":["b2"]}]}\n\n'
         f'拍点：\n{body}'
     )
@@ -581,6 +638,67 @@ def project_output_language(project_id: str) -> str:
         return 'source'
 
 
+def _payload_ready(parsed: dict[str, Any], required: str) -> bool:
+    if not parsed:
+        return False
+    if required == 'beats':
+        return isinstance(parsed.get('beats'), list)
+    if required == 'logline':
+        return bool(str(parsed.get('logline') or '').strip()) or isinstance(parsed.get('characters'), list)
+    return True
+
+
+def _call_json(caller: Llm, prompt: str, *, required: str) -> dict[str, Any]:
+    """One strict retry when the model does not return the JSON object we asked for."""
+    raw = caller(prompt)
+    parsed = _parse_json(raw)
+    if _payload_ready(parsed, required):
+        return parsed
+    try:
+        retried = caller(prompt + '\n上一次不是合法 JSON。只返回一个 JSON 对象，不要 Markdown，不要解释。')
+    except Exception as exc:  # noqa: BLE001 - the first reply still stands
+        logger.info('story map json retry skipped (%s)', type(exc).__name__)
+        return parsed
+    second = _parse_json(retried)
+    return second if _payload_ready(second, required) else parsed
+
+
+_LONG_ROWS = 300
+_LONG_CHARS = 4000
+_LONG_WINDOW = WindowSize(7 * 60, 40, 4500, 'story')
+_LONG_MAX_CUES = 160
+_LONG_OVERLAP_CUES = 12
+
+
+def _split_long_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for first, last in spans:
+        if last - first + 1 <= _LONG_MAX_CUES:
+            out.append((first, last))
+            continue
+        cursor = first
+        while cursor <= last:
+            end = min(last, cursor + _LONG_MAX_CUES - 1)
+            out.append((cursor, end))
+            if end >= last:
+                break
+            cursor = max(cursor + 1, end - _LONG_OVERLAP_CUES + 1)
+    return out
+
+
+def _finish_story_text(logline: str, conflict: str, characters: list[dict[str, str]], beats: list[dict[str, Any]]) -> tuple[str, str, list[dict[str, str]], list[dict[str, Any]]]:
+    logline = _simplify_text(logline)
+    conflict = _simplify_text(conflict)
+    for person in characters:
+        person['name'] = _simplify_text(person['name'])
+        person['description'] = _simplify_text(person['description'])
+    for beat in beats:
+        beat['summary'] = _simplify_text(str(beat.get('summary') or ''))
+        beat['key_quote'] = _simplify_text(str(beat.get('key_quote') or ''))
+        beat['highlights'] = [_simplify_text(item) for item in beat.get('highlights') or []]
+    return logline, conflict, characters, beats
+
+
 def build_story_map(
     entries: list[dict[str, Any]],
     *,
@@ -597,17 +715,21 @@ def build_story_map(
     if not doc.rows:
         raise UserFacingError('没有可用字幕，无法整理剧情', code='timeline_empty')
     caller = llm or default_llm
-    size = window or STORY_WINDOW
+    text_len = sum(len(getattr(row, 'text', '') or '') for row in doc.rows)
+    long = len(doc.rows) > _LONG_ROWS or text_len > _LONG_CHARS
+    size = _LONG_WINDOW if long else (window or STORY_WINDOW)
+    spans = turn_aware_windows(doc, size)
+    if long:
+        spans = _split_long_spans(spans)
     collected: list[dict[str, Any]] = []
     saw_model = False
-    for first, last in turn_aware_windows(doc, size):
+    for first, last in spans:
         try:
-            raw = caller(_window_prompt(doc, first, last, simplified=simplified))
+            parsed = _call_json(caller, _window_prompt(doc, first, last, simplified=simplified), required='beats')
         except Exception as exc:  # noqa: BLE001 - one window must not sink the map
             logger.warning('story map window skipped (%s)', type(exc).__name__)
             continue
         saw_model = True
-        parsed = _parse_json(raw)
         collected.extend(_ground_window(doc, first, last, parsed.get('beats'), simplified=simplified))
     if collected:
         collected = _cover_gaps(doc, collected)
@@ -617,27 +739,25 @@ def build_story_map(
         source = 'transcript'
     collected = _assign_ids(_cap(_dedupe(collected)))
     logline = ''
+    core_conflict = ''
     characters: list[dict[str, str]] = []
+    synth: dict[str, Any] = {}
     if source == 'llm' and saw_model and collected:
         try:
-            synth = _parse_json(caller(_synth_prompt(collected, simplified=simplified)))
+            synth = _call_json(caller, _synth_prompt(collected, simplified=simplified), required='logline')
         except Exception as exc:  # noqa: BLE001
             logger.warning('story map synthesis skipped (%s)', type(exc).__name__)
             synth = {}
         logline = _clip(synth.get('logline'), 300)
+        core_conflict = _clip(synth.get('core_conflict'), 200)
         characters = _characters_from(synth.get('characters'), doc)
-        if simplified:
-            logline = _simplify_text(logline)
-            for person in characters:
-                person['name'] = _simplify_text(person['name'])
-                person['description'] = _simplify_text(person['description'])
-            for beat in collected:
-                beat['summary'] = _simplify_text(beat['summary'])
-                beat['key_quote'] = _simplify_text(beat['key_quote'])
-                beat['highlights'] = [_simplify_text(item) for item in beat['highlights']]
         _apply_links(collected, synth.get('links'))
     else:
         characters = _characters_from([], doc)
+    if not core_conflict and collected:
+        lead = max(collected, key=lambda beat: (beat['importance'], beat['start']))
+        core_conflict = _clip(lead.get('summary'), 200)
+    logline, core_conflict, characters, collected = _finish_story_text(logline, core_conflict, characters, collected)
     if not logline and collected:
         if len(collected) == 1:
             logline = collected[0]['summary'][:300]
@@ -649,6 +769,7 @@ def build_story_map(
         'status': 'completed',
         'source': source,
         'logline': logline,
+        'core_conflict': core_conflict,
         'characters': characters,
         'beats': collected,
         'highlights': [beat['id'] for beat in ranked[:12]],
@@ -667,6 +788,7 @@ def _idle() -> dict[str, Any]:
         'run_id': '',
         'source': '',
         'logline': '',
+        'core_conflict': '',
         'characters': [],
         'beats': [],
         'highlights': [],
@@ -796,6 +918,7 @@ def start_story_map(project_id: str) -> dict[str, Any]:
             'run_id': run_id,
             'source': '',
             'logline': '',
+            'core_conflict': '',
             'characters': [],
             'beats': [],
             'highlights': [],
