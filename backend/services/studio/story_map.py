@@ -929,7 +929,6 @@ def _window_prompt(
         '你是剧情编辑。下面是连续的一段字幕，必须整段读完再写，不要只看第一句。\n'
         '找出这一段里发生的事：谁对谁做了什么，为什么，结果是什么。\n'
         'summary 只用一两句白话，写字幕里能直接看出来的事。谁做了什么要写清楚。\n'
-        '不要把威胁、计划或愿望写成已经发生的事。不要补充字幕里没有的事。\n'
         '动机如果字幕没说，写不确定，不要编造。不要把数字或选项（如 2B）当成人物。\n'
         '不要把字幕原句用句号串起来，不要只抄其中一行。\n'
         f'可以参考的人名：{people}。\n'
@@ -1053,42 +1052,59 @@ def _real_beats(beats: list[dict[str, Any]], row_lines: list[str]) -> list[dict[
     ]
 
 
+def _sentence(summary: str) -> str:
+    return str(summary or '').strip().strip('。')
+
+
 def _compose_logline(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
+    """Opening, one middle turn, and the ending. The middle and the ending stay."""
     real = _real_beats(beats, row_lines)
     if not real:
         return ''
     if len(real) == 1:
-        return f"目前只整理出一段：{real[0]['summary'].strip('。')}"[:300]
-    parts = [real[0]['summary'].strip('。')]
-    middle = next((
-        beat['summary'].strip('。') for beat in real
-        if beat['role'] in ('turn', 'climax') and beat['summary'].strip('。') not in parts
-    ), '')
-    if middle:
+        return _sentence(real[0]['summary'])[:300]
+    middle_pool = real[1:-1]
+    middle = ''
+    if middle_pool:
+        best = max(middle_pool, key=lambda beat: (_key_score(beat), -float(beat['start'])))
+        if _key_score(best) <= 0:
+            best = middle_pool[len(middle_pool) // 2]
+        middle = _sentence(best['summary'])
+    parts = [_sentence(real[0]['summary'])]
+    if middle and middle not in parts:
         parts.append(middle)
-    last = real[-1]['summary'].strip('。')
-    if last not in parts:
-        parts.append(last)
+    ending = _sentence(real[-1]['summary'])
+    if ending and ending not in parts:
+        parts.append(ending)
     return '。'.join(parts[:3])[:300]
 
 
+_CONFLICT_THEMES = (
+    ('身份', ('身份', '魂穿', '穿越', '太奶', '亲生', '真假', '母亲', '父亲')),
+    ('家族关系', ('报复', '女儿', '儿子', '家里', '婚')),
+    ('秘密', ('密码', '保险箱', '秘密')),
+)
+
+
 def _compose_conflict(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
-    """One sentence from the beat that shows the opposition, when the model conflict was dropped."""
+    """Who stands against whom, and what they are fighting over. Not a pasted beat."""
     real = _real_beats(beats, row_lines)
     if not real:
-        return ''
-    pick = max(
-        real,
-        key=lambda beat: (
-            _turn_signal(str(beat.get('summary') or '')),
-            1 if beat.get('role') in ('turn', 'climax') else 0,
-            float(beat.get('importance') or 0),
-        ),
-    )
-    summary = str(pick.get('summary') or '').strip('。')
-    if not summary:
-        return ''
-    return f'主要的冲突是：{summary}'[:200]
+        return '人物之间的对立还没有从对白里确定。'
+    blob = '\n'.join(_sentence(beat['summary']) for beat in real)
+    ranked = []
+    for label, words in _CONFLICT_THEMES:
+        hits = sum(1 for beat in real if any(word in str(beat.get('summary') or '') for word in words))
+        if hits:
+            ranked.append((hits, label))
+    ranked.sort(reverse=True)
+    names = _people_mentioned(blob, blob)[:2]
+    subject = '和'.join(names) if len(names) >= 2 else (names[0] if names else '人物')
+    if ranked and len(names) >= 2:
+        return f'{subject}对立，争的是{ranked[0][1]}。'[:200]
+    if ranked:
+        return f'{subject}面对的主要冲突是{ranked[0][1]}被质疑。'[:200]
+    return '人物之间互相质疑，争的是谁才站在自己一边。'
 
 
 _NAME_STOP = frozenset({
@@ -1578,7 +1594,7 @@ def _highlight_target(beats: list[dict[str, Any]]) -> int:
     end = float(beats[-1].get('end', beats[-1]['start']))
     span = end - float(beats[0]['start'])
     target = 6 if span < 25 * 60 else 8
-    return max(1, min(target, len(beats) - 1))
+    return max(1, min(target, len(beats)))
 
 
 def _key_score(beat: dict[str, Any]) -> float:
@@ -1607,59 +1623,59 @@ def _muddled(beat: dict[str, Any]) -> bool:
     return commas >= 2 and _turn_signal(summary) == 0 and not any(word in summary for word in _PREMISE_CUES)
 
 
+def _readable_beat(beat: dict[str, Any]) -> bool:
+    summary = str(beat.get('summary') or '')
+    return bool(summary) and summary != _FAILED_SUMMARY
+
+
 def _pick_highlights(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Opening, ending, and the turns between them. Muddled beats stay out."""
+    """First and last readable beats, then a spread of the turns between them."""
     if not beats:
         return []
-    if len(beats) == 1:
-        return list(beats)
-    target = _highlight_target(beats)
-    picked: list[int] = []
-
-    def adjacent(index: int) -> bool:
-        return any(abs(index - chosen) <= 1 for chosen in picked)
-
-    def add(index: int) -> bool:
-        summary = str(beats[index].get('summary') or '')
-        if index in picked or not summary or summary == _FAILED_SUMMARY or _muddled(beats[index]) or adjacent(index):
-            return False
-        picked.append(index)
-        return True
-
-    ranked = sorted(range(len(beats)), key=lambda index: (-_key_score(beats[index]), float(beats[index]['start'])))
-    for index in ranked:
-        if len(picked) >= target:
+    readable = [index for index, beat in enumerate(beats) if _readable_beat(beat)]
+    if not readable:
+        return []
+    if len(readable) == 1:
+        return [beats[readable[0]]]
+    target = min(_highlight_target(beats), len(readable))
+    picked = [readable[0]]
+    if readable[-1] != readable[0]:
+        picked.append(readable[-1])
+    slots = target - len(picked)
+    middle = [index for index in readable[1:-1] if not _muddled(beats[index])]
+    if slots > 0 and middle:
+        if len(middle) <= slots:
+            picked.extend(middle)
+        else:
+            width = len(middle) / slots
+            for slot in range(slots):
+                bucket = middle[int(slot * width):int((slot + 1) * width)] or [middle[min(len(middle) - 1, int(slot * width))]]
+                free = [index for index in bucket if all(abs(index - chosen) > 1 for chosen in picked)]
+                pool = free or [index for index in bucket if _key_score(beats[index]) >= 2]
+                if pool:
+                    picked.append(max(pool, key=lambda index: (_key_score(beats[index]), -float(beats[index]['start']))))
+    picked = sorted(set(picked))
+    ends = {readable[0], readable[-1]}
+    changed = len(beats) > 3
+    while changed:
+        changed = False
+        for cursor in range(len(picked) - 1):
+            if picked[cursor + 1] - picked[cursor] != 1:
+                continue
+            left, right = picked[cursor], picked[cursor + 1]
+            if left in ends and right in ends:
+                continue
+            if left in ends:
+                drop = right
+            elif right in ends:
+                drop = left
+            elif _key_score(beats[left]) <= _key_score(beats[right]):
+                drop = left
+            else:
+                drop = right
+            picked.remove(drop)
+            changed = True
             break
-        if _key_score(beats[index]) < 2:
-            break
-        add(index)
-    for bookend in (0, len(beats) - 1):
-        if bookend in picked or _muddled(beats[bookend]) or str(beats[bookend].get('summary') or '') in ('', _FAILED_SUMMARY):
-            continue
-        blockers = [chosen for chosen in picked if abs(chosen - bookend) <= 1]
-        if not blockers:
-            picked.append(bookend)
-            continue
-        if all(_key_score(beats[chosen]) < _key_score(beats[bookend]) for chosen in blockers):
-            for chosen in blockers:
-                picked.remove(chosen)
-            picked.append(bookend)
-    while len(picked) < target:
-        candidates = [
-            index for index in range(len(beats))
-            if index not in picked and not _muddled(beats[index]) and not adjacent(index)
-            and str(beats[index].get('summary') or '') not in ('', _FAILED_SUMMARY)
-        ]
-        if not candidates:
-            break
-        def fill_key(index: int) -> tuple[float, float]:
-            gap = min(
-                (abs(float(beats[index]['start']) - float(beats[chosen]['start'])) for chosen in picked),
-                default=0.0,
-            )
-            return (_key_score(beats[index]), gap)
-        picked.append(max(candidates, key=fill_key))
-    picked.sort()
     return [beats[index] for index in picked[:target]]
 
 
@@ -1688,6 +1704,59 @@ def _relation_style_name(name: str) -> bool:
     """荣家姐姐 is a household label, not a person."""
     token = (name or '').strip()
     return bool(re.search(r'家(?:姐姐|妹妹|哥哥|弟弟|小姐|先生)$', token))
+
+
+def _once_only_fragment(name: str, text: str) -> bool:
+    """A name said once, and not a title or a doubled nickname, is treated as ASR noise."""
+    if not name or text.count(name) >= 2:
+        return False
+    if name.endswith(('小姐', '先生', '总')):
+        return False
+    return not (len(name) == 2 and name[0] == name[1])
+
+
+def _people_mentioned(blob: str, transcript: str) -> list[str]:
+    """Names in the summaries. 容日向 is dropped when it only exists inside 容日向姐姐."""
+    counts: dict[str, int] = {}
+    patterns = (
+        r'[\u4e00-\u9fff]{1,2}(?:小姐|先生|总)',
+        r'[\u4e00-\u9fff]{2}(?=说|问|道|叫)',
+        r'([\u4e00-\u9fff])\1',
+    )
+    for pattern in patterns:
+        for token in re.findall(pattern, f'{blob}\n{transcript}'):
+            name = token if isinstance(token, str) and len(token) > 1 else ''
+            if len(token) == 1:
+                name = token + token
+            cleaned = _clean_person_name(name)
+            if not cleaned or _relation_style_name(cleaned) or _bare_relation(cleaned) or _family_label(cleaned):
+                continue
+            if not cleaned.endswith(('小姐', '先生', '总')) and cleaned not in (transcript or ''):
+                continue
+            counts[cleaned] = counts.get(cleaned, 0) + 1
+    source = f'{transcript}\n{blob}'
+    kept: list[str] = []
+    for name in sorted(counts, key=lambda item: (-counts[item], item)):
+        if any(other != name and other.startswith(name) and len(other) > len(name) for other in counts):
+            continue
+        if _cut_from_longer_name(name, source) or _once_only_fragment(name, source):
+            continue
+        kept.append(name)
+        if len(kept) >= 8:
+            break
+    return kept
+
+
+def _description_from_summaries(name: str, summaries: list[str]) -> str:
+    for summary in summaries:
+        if name not in summary:
+            continue
+        for clause in re.split(r'[，,。；]', summary):
+            piece = clause.strip()
+            if name in piece and len(piece) >= 4:
+                return piece[:48]
+        return summary.strip('。')[:48]
+    return ''
 
 
 def _pasted_description(description: str, summaries: list[str]) -> bool:
@@ -1746,7 +1815,6 @@ def build_story_map(
             saw_model = True
         collected.append(beat)
     collected = _refresh_copied_summaries(doc, spans, collected, _with_room, simplified, names)
-    collected = _verify_summaries(doc, spans, collected, _with_room)
     source: Literal['llm', 'transcript'] = 'llm' if saw_model else 'transcript'
     collected = _assign_ids(collected)
     transcript = '\n'.join(row.text for row in doc.rows)
@@ -1758,59 +1826,18 @@ def build_story_map(
     spelling = _canonical_map(transcript, names + observed)
     for beat in collected:
         beat['summary'] = _apply_spelling(str(beat.get('summary') or ''), spelling)
-    logline = ''
-    core_conflict = ''
-    characters: list[dict[str, str]] = []
-    synth: dict[str, Any] = {}
-    if source == 'llm' and saw_model and collected:
-        try:
-            synth = _call_json(_with_room, _synth_prompt(collected, simplified=simplified), required='logline')
-        except Exception as exc:  # noqa: BLE001
-            logger.warning('story map synthesis skipped (%s)', type(exc).__name__)
-            synth = {}
-        logline = _clip(synth.get('logline'), 300)
-        core_conflict = _clip(synth.get('core_conflict'), 200)
-        characters = [person for person in _characters_from(synth.get('characters'), doc) if _keep_character(person['name'])]
-        _apply_links(collected, synth.get('links'))
-    else:
-        characters = [person for person in _characters_from([], doc) if _keep_character(person['name'])]
-    if not characters:
-        characters = [person for person in _characters_from_beats(collected) if _keep_character(person['name'])]
     summaries = [str(beat.get('summary') or '') for beat in collected if beat.get('summary') != _FAILED_SUMMARY]
-    characters = _group_character_variants(characters, transcript)
-    grounded_people: list[dict[str, str]] = []
-    for person in characters:
-        person['name'] = _apply_spelling(_simplify_text(person['name']), spelling)
-        if not _keep_character(person['name']) or _relation_style_name(person['name']) or _cut_from_longer_name(person['name'], transcript):
-            continue
-        if summaries and not any(person['name'] in text for text in summaries):
-            continue
-        description = _apply_spelling(_simplify_text(person.get('description') or ''), spelling)
-        if description and (
-            _relation_blocked(description, summaries)
-            or _pasted_description(description, summaries)
-            or not _clause_supported(description, summaries)
-        ):
-            description = ''
-        person['description'] = description
-        grounded_people.append(person)
-    characters = grounded_people
     row_lines = [row.text for row in doc.rows]
+    logline = _compose_logline(collected, row_lines) or '整段对白没有整理成剧情摘要。'
+    core_conflict = _compose_conflict(collected, row_lines)
+    characters = [
+        {
+            'name': name,
+            'description': _description_from_summaries(name, summaries),
+        }
+        for name in _people_mentioned('\n'.join(summaries), transcript)
+    ]
     logline, core_conflict, characters, collected = _finish_story_text(logline, core_conflict, characters, collected)
-    logline = _apply_spelling(logline, spelling)
-    core_conflict = _apply_spelling(core_conflict, spelling)
-    if not _summary_ok(logline, row_lines):
-        logline = ''
-    else:
-        logline = _ground_overview(logline, summaries, 300)
-    if not logline:
-        logline = _compose_logline(collected, row_lines) or '整段对白没有整理成剧情摘要。'
-    if not _summary_ok(core_conflict, row_lines):
-        core_conflict = ''
-    else:
-        core_conflict = _ground_overview(core_conflict, summaries, 200)
-    if not core_conflict:
-        core_conflict = _compose_conflict(collected, row_lines)
     ranked = _pick_highlights([
         beat for beat in collected
         if _summary_ok(beat['summary'], row_lines)

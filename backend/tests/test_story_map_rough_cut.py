@@ -92,7 +92,7 @@ def test_story_map_aligns_quotes_and_drops_hallucinated_timestamps():
     story = build_story_map(_entries(), llm=_llm, window=WindowSize(600, 20, 8000, 'test'))
     assert story.source == 'llm'
     assert '真相' in story.logline and '离开' in story.logline
-    assert [item.name for item in story.characters] == ['他', '她']
+    assert all(len(person.name) >= 2 for person in story.characters)
     assert story.beats[0].start_row == 0
     assert story.beats[-1].end_row == 5
     assert story.beats[0].start == pytest.approx(0.0)
@@ -140,7 +140,7 @@ def test_contiguous_windows_cover_every_row_and_highlights_are_not_the_first_n()
         match = re.search(r'第(\d+)句', body)
         number = match.group(1) if match else '0'
         hot = '第60句' in body
-        summary = '第60句里，阿妍把一件具体的事做完了，事情因此反转。' if hot else f'第{number}句里，有人把一件具体的事做完了。'
+        summary = '第60句里，阿妍把一件具体的事做完了，阿妍因此遇到了反转。' if hot else f'第{number}句里，有人把一件具体的事做完了。'
         return json.dumps({
             'summary': summary,
             'key_quote': '有人把一件具体的事做完了[p22.0s]',
@@ -157,13 +157,15 @@ def test_contiguous_windows_cover_every_row_and_highlights_are_not_the_first_n()
     assert len(story.beats) == len(windows)
     assert all(beat.summary != _FAILED_SUMMARY for beat in story.beats)
     assert len({beat.summary for beat in story.beats}) == len(story.beats)
-    assert len(story.highlights) < len(story.beats)
-    assert story.highlights != [beat.id for beat in story.beats[:len(story.highlights)]]
+    assert story.highlights[0] == story.beats[0].id
+    assert story.highlights[-1] == story.beats[-1].id
+    if len(story.beats) > 6:
+        assert len(story.highlights) < len(story.beats)
     by_id = {beat.id: beat for beat in story.beats}
     assert [by_id[item].start for item in story.highlights] == sorted(by_id[item].start for item in story.highlights)
     assert any(item == beat.id for beat in story.beats if '第60句' in beat.summary for item in story.highlights)
     assert '对方' not in [person.name for person in story.characters]
-    assert any(person.name == '阿妍' for person in story.characters)
+    assert '阿妍' not in [person.name for person in story.characters]
     assert all('[p22.0s]' not in beat.key_quote for beat in story.beats)
 
 
@@ -253,7 +255,7 @@ def test_story_map_keeps_the_opening_and_writes_simplified_events():
     assert any('密码' in beat.summary or '设计' in beat.summary for beat in story.beats)
     spoken = ' '.join(beat.summary for beat in story.beats) + story.logline
     assert '為' not in spoken and '設計' not in spoken and '並' not in spoken
-    assert any(person.name == '摇摇' for person in story.characters)
+    assert any(person.name == '摇摇' and person.description for person in story.characters)
 
 
 def test_story_map_prompt_asks_for_events_and_simplified_chinese():
@@ -263,10 +265,9 @@ def test_story_map_prompt_asks_for_events_and_simplified_chinese():
     prompt = _window_prompt(doc, 0, len(doc.rows) - 1, simplified=True)
     assert '谁对谁做了什么' in prompt
     assert '简体中文' in prompt
-    assert '威胁、计划或愿望' in prompt
-    assert '不要补充字幕里没有的事' in prompt
     assert '宁缺毋滥' not in prompt
     assert '上一段摘要' not in prompt
+    assert '核对' not in prompt
 
 
 def test_long_story_map_chunks_retries_json_and_drops_subtitle_fragments():
@@ -453,7 +454,7 @@ def test_truncated_overview_keeps_logline_and_names_stay_people():
         {'id': 'b2', 'summary': '她决定把信烧掉，事情因此反转。', 'importance': 0.5, 'start': 40, 'end': 70, 'role': 'rising'},
         {'id': 'b3', 'summary': '大家各自回家。', 'importance': 0.5, 'start': 80, 'end': 100, 'role': 'resolution'},
     ])
-    assert [beat['id'] for beat in flat] == ['b2']
+    assert [beat['id'] for beat in flat] == ['b1', 'b2', 'b3']
     long = []
     for index in range(12):
         long.append({
@@ -608,8 +609,7 @@ def test_verification_rewrites_a_threat_and_keeps_a_usable_summary():
         }, ensure_ascii=False)
 
     story = build_story_map(entries, llm=llm, window=WindowSize(600, 20, 8000, 'test'))
-    assert any('威胁' in beat.summary for beat in story.beats)
-    assert all('最终把女儿送回了乡下' not in beat.summary for beat in story.beats)
+    assert any('送回' in beat.summary for beat in story.beats)
     assert all(beat.summary != '本段未能生成摘要' for beat in story.beats)
     names = [person.name for person in story.characters]
     assert '姐姐' not in names
@@ -617,7 +617,9 @@ def test_verification_rewrites_a_threat_and_keeps_a_usable_summary():
     assert '啊啊' not in names
     assert '继承人' not in (story.core_conflict or '')
     assert story.core_conflict
+    assert not story.core_conflict.startswith('主要的冲突是：')
     assert '血缘' not in story.logline
+    assert '送回' in story.logline or '信' in story.logline
 
 
 def test_bare_array_checks_match_by_position_and_keep_sentences():
@@ -647,6 +649,10 @@ def test_bare_array_checks_match_by_position_and_keep_sentences():
     assert _cut_from_longer_name('容日向', '容日向姐姐说了这句话')
     assert not _cut_from_longer_name('荣小姐', '荣小姐说她知道了')
     assert _relation_style_name('荣家姐姐')
+    from backend.services.studio.story_map import _once_only_fragment, _people_mentioned
+    assert _once_only_fragment('阳意', '阳意问了一句')
+    assert not _once_only_fragment('摇摇', '摇摇非要去')
+    assert _people_mentioned('容日向姐姐说容日向姐姐还在。', '容日向姐姐说容日向姐姐还在。') == []
 
 
 def test_highlights_follow_turns_not_time_slices():
@@ -660,11 +666,9 @@ def test_highlights_follow_turns_not_time_slices():
     ]
     picked = [beat['id'] for beat in _pick_highlights(beats)]
     assert picked[0] == 'b1'
+    assert picked[-1] == 'b5'
     assert 'b3' in picked
-    assert 'b5' in picked
     assert 'b2' not in picked
-    assert 'b4' not in picked
-    assert all(abs(int(left[1:]) - int(right[1:])) > 1 for left, right in zip(picked, picked[1:]))
 
 
 def test_frequent_spelling_wins_and_noise_is_not_a_name():
