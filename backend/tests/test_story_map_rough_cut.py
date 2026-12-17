@@ -684,6 +684,39 @@ def test_bare_array_checks_match_by_position_and_keep_sentences():
     assert _description_from_summaries('荣小姐', ['有人反对，但荣小姐不认']) == ''
     assert _description_from_summaries('龙总', ['质问龙总']) == ''
     assert _description_from_summaries('荣小姐', ['荣小姐不肯认下这个孩子']) == '荣小姐不肯认下这个孩子'
+    bridged = _people_mentioned(
+        '容小姐说不认。容小姐又说。荣誉小姐问了一句。荣誉小姐又问。',
+        '荣小姐说了话。荣小姐又说。荣小姐再问。龙总来过。',
+    )
+    assert bridged == ['荣小姐']
+    assert '容小姐' not in bridged and '荣誉小姐' not in bridged and '龙总' not in bridged
+    plain = _people_mentioned(
+        '祭圣英还活着。',
+        '叶哥来了。叶哥又来了。摇摇笑了。摇摇走了。祭圣英还在。祭圣英又来了。就知道了。刚刚好。好好的。不知说了。不知又说。',
+    )
+    assert '叶哥' in plain and '摇摇' in plain and '祭圣英' in plain
+    assert '就知' not in plain and '刚刚' not in plain and '好好' not in plain and '不知' not in plain
+    quoted = _people_mentioned(
+        '祭圣英还活着。祭圣英又出现了。',
+        '荣小姐说了。荣小姐又说。祭圣英来过。',
+    )
+    assert '祭圣英' in quoted
+    assert '祭圣英' not in _people_mentioned('', '荣小姐说了。荣小姐又说。祭圣英来过。')
+    one_name = _compose_conflict(
+        [
+            {'summary': '有人让叶哥展示自己的实力，并要求剪辑一段内容。', 'start': 0, 'end': 10, 'importance': 0.4},
+            {'summary': '荣总批评女儿行为大胆，祭宗提到早儿还活着。', 'start': 20, 'end': 40, 'importance': 0.8, 'role': 'turn'},
+            {'summary': '事情到这里收住了。', 'start': 50, 'end': 60, 'importance': 0.4},
+        ],
+        [
+            '有人让叶哥展示自己的实力，并要求剪辑一段内容，众人看着。',
+            '荣总批评女儿行为大胆，祭宗提到早儿还活着，屋里很安静。',
+            '事情到这里收住了，没有人再说话。',
+        ],
+        ['荣总'],
+    )
+    assert one_name == '围绕荣总的分歧贯穿全片。'
+    assert '剪辑' not in one_name and '祭宗' not in one_name
     conflict = _compose_conflict(
         [
             {'summary': '回应说她才知道这件事，个人也问了一句。', 'start': 0, 'end': 10, 'importance': 0.4},

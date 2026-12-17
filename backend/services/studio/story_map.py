@@ -865,7 +865,7 @@ def _strip_leading_joiners(token: str) -> str:
 def _clean_person_name(token: str) -> str:
     """A 2–3 character name, or a short 小姐/先生 title. Phrases with 我/的/说 stay out."""
     name = _strip_leading_joiners(token)
-    titled = re.fullmatch(r'[\u4e00-\u9fff]{1,2}(?:小姐|先生|总)', name)
+    titled = re.fullmatch(r'[\u4e00-\u9fff]{1,2}(?:小姐|先生|总|哥|姐)', name)
     plain = re.fullmatch(r'[\u4e00-\u9fff]{2,3}', name)
     if not titled and not plain:
         return ''
@@ -875,7 +875,7 @@ def _clean_person_name(token: str) -> str:
         return ''
     if name.startswith(('家', '大', '小', '不', '就', '才', '个')):
         return ''
-    if re.fullmatch(r'[大小这那一](?:小姐|先生|总)', name):
+    if name in {'哥哥', '姐姐'} or re.fullmatch(r'[大小这那一个家](?:哥|姐|小姐|先生|总)', name):
         return ''
     if len(name) == 2 and name[0] == name[1] and name[0] in '好个在多谢刚知':
         return ''
@@ -890,7 +890,7 @@ def _names_addressed(text: str, *, limit: int = 8) -> list[str]:
     # 道 in 知道 is not a speech verb. A comma before 但 is not the start of 但荣小姐.
     boundary = f'(?:^|[，,。！？!?\\s{_LEADING_CHARS}])'
     patterns = (
-        boundary + r'([\u4e00-\u9fff]{1,2}(?:小姐|先生|总))',
+        boundary + r'([\u4e00-\u9fff]{1,2}(?:小姐|先生|总|哥|姐))',
         r'(?:^|[，,。！？!?\s])([\u4e00-\u9fff]{2,3})(?:说|问|(?<!知)道|叫)',
     )
     for pattern in patterns:
@@ -1123,12 +1123,16 @@ def _compose_conflict(beats: list[dict[str, Any]], row_lines: list[str], names: 
         kept = _clean_person_name(name)
         if kept and kept not in clean:
             clean.append(kept)
-    if len(clean) >= 2:
-        return f'{clean[0]}与{clean[1]}的分歧贯穿全片。'[:200]
-    middle = _middle_summary(real)
-    if middle:
-        return middle if middle.endswith('。') else f'{middle}。'
-    return '人物之间的分歧还没有从这些段落里确定。'
+    sides = []
+    for name in clean:
+        if any(_same_person(name, other) for other in sides):
+            continue
+        sides.append(name)
+    if len(sides) >= 2:
+        return f'{sides[0]}与{sides[1]}的分歧贯穿全片。'[:200]
+    if len(sides) == 1:
+        return f'围绕{sides[0]}的分歧贯穿全片。'[:200]
+    return '人物之间的分歧贯穿全片。'
 
 
 def _middle_summary(real: list[dict[str, Any]]) -> str:
@@ -1721,7 +1725,7 @@ def _pick_highlights(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _cut_from_longer_name(name: str, text: str) -> bool:
-    """季顺 is cut from 季顺英. 容日向 is cut from 容日向姐姐. 荣小姐说 is a whole name."""
+    """季顺 is cut from 季顺英. 容日向 is cut from 容日向姐姐. 叶哥来了 stays 叶哥."""
     if len(name) < 2 or not text or name not in text:
         return False
     if len(name) == 2 and name[0] == name[1]:
@@ -1729,16 +1733,25 @@ def _cut_from_longer_name(name: str, text: str) -> bool:
     for suffix in ('小姐', '先生', '姐姐', '哥哥', '妹妹', '弟弟'):
         if not name.endswith(suffix) and (name + suffix) in text:
             return True
-    for match in re.finditer(re.escape(name) + r'([\u4e00-\u9fff])', text):
-        extra = match.group(1)
-        if extra in _FUNCTION_NEXT:
-            continue
-        end = match.end()
-        nxt = text[end] if end < len(text) else ''
-        if nxt and '\u4e00' <= nxt <= '\u9fff' and nxt not in _FUNCTION_NEXT:
-            continue
-        return True
-    return False
+    if name.endswith(('小姐', '先生', '总', '哥', '姐')):
+        return False
+    longer: set[str] = set()
+    standalone = 0
+    start = 0
+    while True:
+        index = text.find(name, start)
+        if index < 0:
+            break
+        end = index + len(name)
+        extra = text[end] if end < len(text) else ''
+        if extra and '\u4e00' <= extra <= '\u9fff' and extra not in _FUNCTION_NEXT:
+            longer.add(name + extra)
+        else:
+            standalone += 1
+        start = end
+    if standalone or len(longer) != 1:
+        return False
+    return bool(_clean_person_name(next(iter(longer))))
 
 
 def _relation_style_name(name: str) -> bool:
@@ -1769,11 +1782,62 @@ def _appears_as_name(name: str, text: str) -> bool:
         start = index + len(name)
 
 
+_PLAIN_CHAR = frozenset('的了是不没这那也就还又都要会能把被让在和与吗呢吧啊呀我你他她它说问道叫过着到从对给')
+
+
+def _plain_names(text: str) -> list[str]:
+    """叶哥, 摇摇, and a three-character name that actually recurs. Ordinary words stay out."""
+    found: list[str] = []
+    doubled: dict[str, int] = {}
+    trigrams: dict[str, int] = {}
+    fourgrams: dict[str, int] = {}
+    for run in re.findall(r'[\u4e00-\u9fff]+', text or ''):
+        for index in range(len(run) - 1):
+            if run[index] == run[index + 1]:
+                token = run[index:index + 2]
+                doubled[token] = doubled.get(token, 0) + 1
+        for index in range(len(run) - 2):
+            token = run[index:index + 3]
+            trigrams[token] = trigrams.get(token, 0) + 1
+        for index in range(len(run) - 3):
+            token = run[index:index + 4]
+            fourgrams[token] = fourgrams.get(token, 0) + 1
+    for token, count in doubled.items():
+        if count >= 2 and _clean_person_name(token):
+            found.append(token)
+    boundary = f'(?:^|[，,。！？!?\\s{_LEADING_CHARS}])'
+    for token in re.findall(boundary + r'([\u4e00-\u9fff]{1,2}(?:哥|姐))', text or ''):
+        cleaned = _clean_person_name(token)
+        if cleaned and text.count(cleaned) >= 2:
+            found.append(cleaned)
+    for token, count in trigrams.items():
+        if count < 2 or any(char in _PLAIN_CHAR for char in token):
+            continue
+        if any(token in longer and times >= count for longer, times in fourgrams.items()):
+            continue
+        cleaned = _clean_person_name(token)
+        if cleaned:
+            found.append(cleaned)
+    return found
+
+
+def _observed_titles(text: str) -> set[str]:
+    """Every title spelling in the subtitles, including ones the address list missed."""
+    found: set[str] = set()
+    for token in re.findall(r'[\u4e00-\u9fff]{1,3}(?:小姐|先生|总|哥|姐)', text or ''):
+        cleaned = _clean_person_name(token)
+        if cleaned:
+            found.add(cleaned)
+    return found
+
+
 def _people_mentioned(blob: str, transcript: str) -> list[str]:
-    """Frequent names from simplified subtitles and summaries. Variants share one spelling."""
+    """Frequent names from simplified subtitles, summaries, and quotes. Variants share one spelling."""
     simple_transcript = _simplify_text(transcript)
     simple_blob = _simplify_text(blob)
     found = _names_addressed(f'{simple_transcript}\n{simple_blob}', limit=24)
+    found.extend(_plain_names(simple_transcript))
+    found.extend(_plain_names(simple_blob))
     accepted: list[str] = []
     for name in found:
         if not _appears_as_name(name, simple_transcript):
@@ -1782,20 +1846,47 @@ def _people_mentioned(blob: str, transcript: str) -> list[str]:
             continue
         if name not in accepted:
             accepted.append(name)
-    groups: list[list[str]] = []
+    observed = _observed_titles(simple_transcript) | set(accepted)
+    parent = {name: name for name in accepted}
+
+    def find(name: str) -> str:
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    def union(left: str, right: str) -> None:
+        parent[find(left)] = find(right)
+
+    for index, left in enumerate(accepted):
+        for right in accepted[index + 1:]:
+            if _same_person(left, right):
+                union(left, right)
+                continue
+            if any(_same_person(left, spelling) and _same_person(right, spelling) for spelling in observed):
+                union(left, right)
+    groups: dict[str, list[str]] = {}
     for name in accepted:
-        for group in groups:
-            if any(_same_person(name, other) for other in group):
-                group.append(name)
-                break
-        else:
-            groups.append([name])
-    ranked = []
-    for group in groups:
-        best = max(group, key=lambda item: (simple_transcript.count(item), len(item)))
+        groups.setdefault(find(name), []).append(name)
+    ranked: list[str] = []
+    for group in groups.values():
+        pool = list(group)
+        for spelling in observed:
+            if any(spelling == item or _same_person(spelling, item) for item in group):
+                pool.append(spelling)
+        best = max(set(pool), key=lambda item: (simple_transcript.count(item), len(item)))
         ranked.append(best)
-    ranked.sort(key=lambda item: (-simple_transcript.count(item), item))
-    return ranked[:6]
+    def mentions(name: str) -> int:
+        return simple_transcript.count(name) + simple_blob.count(name)
+
+    ranked.sort(key=lambda item: (-mentions(item), item))
+    # Twice in the subtitles, or twice in the summaries and quotes and at least once in the subtitles.
+    # A name seen only once, such as 龙总, is kept only when nothing else qualifies.
+    frequent = [
+        name for name in ranked
+        if simple_transcript.count(name) >= 1 and mentions(name) >= 2
+    ]
+    return (frequent or ranked)[:6]
 
 
 def _usable_description(name: str, piece: str) -> str:
@@ -1889,11 +1980,12 @@ def build_story_map(
     for beat in collected:
         beat['summary'] = _apply_spelling(str(beat.get('summary') or ''), spelling)
     summaries = [str(beat.get('summary') or '') for beat in collected if beat.get('summary') != _FAILED_SUMMARY]
+    quotes = [str(beat.get('key_quote') or '') for beat in collected if beat.get('key_quote')]
     row_lines = [row.text for row in doc.rows]
     logline = _compose_logline(collected, row_lines) or '整段对白没有整理成剧情摘要。'
     if logline and not logline.endswith('。'):
         logline += '。'
-    mentioned = _people_mentioned('\n'.join(summaries), transcript)
+    mentioned = _people_mentioned('\n'.join(summaries + quotes), transcript)
     characters = [
         {
             'name': name,
