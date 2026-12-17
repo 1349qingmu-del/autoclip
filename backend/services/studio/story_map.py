@@ -23,7 +23,6 @@ from backend.pipeline.editorial_v2.discourse_index import (
     build_discourse_document,
     format_discourse_rows,
 )
-from backend.pipeline.editorial_v2.narrative_finder import turn_aware_windows
 from backend.pipeline.editorial_v2.quote_aligner import align_quote_to_row
 
 logger = logging.getLogger(__name__)
@@ -31,7 +30,11 @@ logger = logging.getLogger(__name__)
 Llm = Callable[[str], str]
 
 STORY_WINDOW = WindowSize(12 * 60, 45, 14_000, 'story')
-_MAX_BEATS = 40
+_MAX_BEATS = 80
+_SCENE_TARGET_LO = 60.0
+_SCENE_TARGET_HI = 120.0
+_SCENE_MIN = 20.0
+_SCENE_PAUSE = 8.0
 _BEAT_ROLES = frozenset({
     'hook', 'setup', 'rising', 'turn', 'climax', 'falling', 'resolution', 'aside',
 })
@@ -663,23 +666,123 @@ def _fill_missing(doc, beats: list[dict[str, Any]], caller: Llm, simplified: boo
     return _resolve_overlaps(covered)
 
 
-def _window_prompt(doc, first: int, last: int, *, simplified: bool = False) -> str:
+_QUOTE_JUNK = re.compile(r'\[p\d+(?:\.\d+)?s\]', re.IGNORECASE)
+_BAD_NAMES = frozenset({
+    '对方', '我们', '他们', '她们', '自己', '大家', '什么', '这个', '那个', '同时',
+    '表现', '但是', '如果', '因为', '所以', '然后', '已经', '可以', '不是', '没有',
+    '一个', '这里', '那里', '开始', '最后', '还是', '只是', '于是', '虽然', '有人',
+    '别人', '某人', '答案', '理科', '文科', '同时表', '表现出', '但又不', '何学',
+})
+_ROLE_IMPORTANCE = {
+    'hook': 0.78, 'setup': 0.42, 'rising': 0.55, 'turn': 0.84,
+    'climax': 0.93, 'falling': 0.48, 'resolution': 0.62, 'aside': 0.22,
+}
+
+
+def _clean_quote(text: str) -> str:
+    cleaned = _QUOTE_JUNK.sub('', text or '')
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip(' ，,。')
+    return cleaned[:200]
+
+
+def _scene_duration(rows, first: int, last: int) -> float:
+    return max(0.0, float(rows[last].end) - float(rows[first].start))
+
+
+def _merge_span(spans: list[tuple[int, int]], index: int) -> list[tuple[int, int]]:
+    left, right = spans[index], spans[index + 1]
+    return spans[:index] + [(left[0], right[1])] + spans[index + 2:]
+
+
+def scene_windows(rows) -> list[tuple[int, int]]:
+    """Contiguous, non-overlapping row ranges covering the whole transcript.
+
+    Each window aims for about one to two minutes and breaks on a long pause.
+    Short windows are merged into a neighbour. Extra windows are merged, never dropped.
+    """
+    count = len(rows)
+    if count == 0:
+        return []
+    spans: list[tuple[int, int]] = []
+    first = 0
+    while first < count:
+        last = first
+        while last + 1 < count:
+            gap = float(rows[last + 1].start) - float(rows[last].end)
+            duration = _scene_duration(rows, first, last)
+            next_duration = _scene_duration(rows, first, last + 1)
+            if next_duration > _SCENE_TARGET_HI and last > first:
+                break
+            if duration >= _SCENE_TARGET_LO and gap >= _SCENE_PAUSE:
+                break
+            last += 1
+        spans.append((first, last))
+        first = last + 1
+    guard = 0
+    while len(spans) > 1 and guard < count:
+        guard += 1
+        short = next((
+            index for index, (start, end) in enumerate(spans)
+            if _scene_duration(rows, start, end) < _SCENE_MIN
+        ), None)
+        if short is None:
+            break
+        spans = _merge_span(spans, short - 1 if short > 0 else 0)
+    while len(spans) > _MAX_BEATS:
+        pair = min(
+            range(len(spans) - 1),
+            key=lambda index: _scene_duration(rows, spans[index][0], spans[index + 1][1]),
+        )
+        spans = _merge_span(spans, pair)
+    return spans
+
+
+def _recurring_names(rows) -> list[str]:
+    """Frequent person-like names. Numbers, answers and ordinary words stay out."""
+    titles = []
+    blob = '\n'.join(str(getattr(row, 'text', '') or '') for row in rows)
+    for token in re.findall(r'[\u4e00-\u9fff]{1,4}(?:小姐|先生|哥哥|姐姐|弟弟|妹妹|老师|大夫)', blob):
+        if token not in titles and token not in _BAD_NAMES:
+            titles.append(token)
+    counts: dict[str, int] = {}
+    for row in rows:
+        for token in re.findall(r'[\u4e00-\u9fff]{2,3}', str(getattr(row, 'text', '') or '')):
+            if token in _BAD_NAMES or token in _NAME_STOP or any(char.isdigit() for char in token):
+                continue
+            counts[token] = counts.get(token, 0) + 1
+    for token, _count in sorted(counts.items(), key=lambda item: (-item[1], -len(item[0]))):
+        if counts[token] < 4:
+            break
+        if any(token in name or name in token for name in titles):
+            continue
+        titles.append(token)
+        if len(titles) >= 12:
+            break
+    return titles[:12]
+
+
+def _window_prompt(
+    doc, first: int, last: int, *, simplified: bool = False,
+    names: list[str] | None = None, before: str = '', after: str = '',
+) -> str:
     rows = format_discourse_rows(doc, first, last + 1)
     script = '用简体中文写 summary，不要写繁体。\n' if simplified else ''
+    people = '、'.join(names or []) or '（没有稳定的人名，不要新造人名）'
+    context = ''
+    if before or after:
+        context = f'上下文（不要写进摘要）：上一段末尾「{before}」下一段开头「{after}」\n'
     return (
-        '你是剧情编辑。下面是视频字幕，每行是「行号|时间|文本」。\n'
-        '找出这一窗里发生的事：谁对谁做了什么，为什么，结果是什么。\n'
-        'summary 写成一句能讲给人听的话，说明谁做了什么、发生了什么变化，至少十个字。'
-        '不要只抄三四字的字幕碎片。'
-        '不要写「揭示」「展现」「推动」「暗示」「引发冲突」「埋下伏笔」这种评论。\n'
-        '人物用字幕里的名字，不要改称主角或角色。\n'
-        '如果这一窗靠近开头，第一拍必须是开场处境，谁在哪、刚发生了什么，不要跳过。\n'
-        'start_quote 和 end_quote 必须从字幕里逐字抄写（各 8–40 字），key_quote 也必须是原文。\n'
-        '禁止编造时间戳，禁止输出 start 或 end 秒数。\n'
+        '你是剧情编辑。下面是连续的一段字幕，必须整段读完再写，不要只看第一句。\n'
+        '找出这一段里发生的事：谁对谁做了什么，为什么，结果是什么。\n'
+        'summary 用 1 到 2 句说明整段里谁做了什么、发生了什么变化，至少十个字。\n'
+        '不要把字幕原句用句号串起来，不要只抄其中一行。\n'
+        f'人名只使用这些：{people}。不要把数字、选项（如 2B）或普通词当成人物。\n'
+        f'{context}'
+        'key_quote 从本段字幕里抄一句有信息的原话，不要带时间标记。\n'
         'role 只能是 hook, setup, rising, turn, climax, falling, resolution, aside 之一。\n'
-        f'这一窗大约 {last - first + 1} 行，按时间写 2–6 拍，开头和转折都要在。\n'
+        'importance 从 0 到 1。只有转折、高潮、开场钩子可以高于 0.7。\n'
         f'{script}'
-        '只返回 JSON：{"beats":[{"summary":"...","key_quote":"...","start_quote":"...","end_quote":"...","role":"rising","importance":0.5,"highlights":["..."]}]}\n\n'
+        '只返回 JSON：{"summary":"...","key_quote":"...","role":"rising","importance":0.5,"highlights":["冲突"]}\n\n'
         f'字幕：\n{rows}'
     )
 
@@ -727,7 +830,7 @@ def _payload_ready(parsed: dict[str, Any], required: str) -> bool:
     if not parsed:
         return False
     if required == 'beats':
-        return isinstance(parsed.get('beats'), list)
+        return isinstance(parsed.get('beats'), list) or bool(str(parsed.get('summary') or '').strip())
     if required == 'logline':
         return bool(str(parsed.get('logline') or '').strip()) or isinstance(parsed.get('characters'), list)
     return True
@@ -843,6 +946,138 @@ def _characters_from_beats(beats: list[dict[str, Any]]) -> list[dict[str, str]]:
     return [{'name': name[:40], 'description': '在这几段里反复出现'} for name in chosen]
 
 
+def _payload_summary(parsed: dict[str, Any], lines: list[str]) -> dict[str, Any] | None:
+    """One summary for a window. Legacy beat lists are joined, and ungrounded quotes are dropped."""
+    if not isinstance(parsed, dict):
+        return None
+    blob = ''.join(_compact(line) for line in lines)
+
+    def grounded(quote: str) -> bool:
+        compact = _compact(quote)
+        return not compact or compact in blob
+
+    if str(parsed.get('summary') or '').strip():
+        quote = str(parsed.get('key_quote') or '')
+        if not grounded(quote):
+            quote = ''
+        return {
+            'summary': str(parsed.get('summary') or '').strip(),
+            'key_quote': quote,
+            'role': str(parsed.get('role') or ''),
+            'importance': parsed.get('importance'),
+            'highlights': parsed.get('highlights') or [],
+        }
+    beats = parsed.get('beats')
+    if not isinstance(beats, list):
+        return None
+    texts: list[str] = []
+    role = 'rising'
+    importance = None
+    best = -1.0
+    highlights: list[str] = []
+    quote = ''
+    for beat in beats:
+        if not isinstance(beat, dict):
+            continue
+        start_quote = str(beat.get('start_quote') or beat.get('key_quote') or '')
+        if start_quote and not grounded(start_quote):
+            continue
+        text = str(beat.get('summary') or '').strip()
+        if text and _summary_ok(text, lines):
+            texts.append(text.strip('。'))
+        weight = _importance(beat.get('importance')) if beat.get('importance') is not None else -1.0
+        if weight >= best:
+            best = weight
+            if beat.get('role') in _BEAT_ROLES:
+                role = str(beat['role'])
+            if beat.get('importance') is not None:
+                importance = beat.get('importance')
+            if beat.get('key_quote'):
+                quote = str(beat.get('key_quote') or '')
+            highlights = beat.get('highlights') or highlights
+    if not texts:
+        return None
+    return {
+        'summary': '。'.join(texts[:2]),
+        'key_quote': quote if grounded(quote) else '',
+        'role': role,
+        'importance': importance,
+        'highlights': highlights,
+    }
+
+
+def _middle_quote(doc, first: int, last: int) -> str:
+    index = first + max(0, (last - first) // 2)
+    return _clean_quote(str(doc.rows[index].text or ''))
+
+
+def _beat_for_window(doc, first: int, last: int, payload: dict[str, Any] | None, *, position: str) -> dict[str, Any]:
+    lines = [doc.rows[index].text for index in range(first, last + 1)]
+    summary = str((payload or {}).get('summary') or '').strip()
+    if not _summary_ok(summary, lines):
+        summary = _FAILED_SUMMARY
+    role = str((payload or {}).get('role') or '')
+    if role not in _BEAT_ROLES or summary == _FAILED_SUMMARY:
+        role = 'setup' if position == 'first' else 'resolution' if position == 'last' else 'aside' if summary == _FAILED_SUMMARY else 'rising'
+    if summary == _FAILED_SUMMARY:
+        importance = 0.1
+        highlights: list[str] = []
+        quote = ''
+    else:
+        raw_importance = (payload or {}).get('importance')
+        importance = _importance(raw_importance) if raw_importance is not None else _ROLE_IMPORTANCE.get(role, 0.5)
+        highlights = _short_list((payload or {}).get('highlights'), limit=3, length=40)
+        quote = _clean_quote(str((payload or {}).get('key_quote') or '')) or _middle_quote(doc, first, last)
+    return {
+        'role': role,
+        'summary': summary[:240],
+        'key_quote': quote,
+        'start': round(float(doc.rows[first].start), 3),
+        'end': round(max(float(doc.rows[last].end), float(doc.rows[first].start) + 0.8), 3),
+        'start_row': int(first),
+        'end_row': int(last),
+        'importance': importance,
+        'highlights': highlights,
+        'cause_of': [],
+        'caused_by': [],
+    }
+
+
+def _summarize_window(
+    doc, first: int, last: int, caller: Llm, simplified: bool,
+    names: list[str], before: str, after: str, *, position: str,
+) -> dict[str, Any]:
+    lines = [doc.rows[index].text for index in range(first, last + 1)]
+    cues = lines + [text for text in (before, after) if text]
+    prompt = _window_prompt(doc, first, last, simplified=simplified, names=names, before=before, after=after)
+    try:
+        parsed = _call_json(caller, prompt, required='beats')
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('story map window skipped (%s)', type(exc).__name__)
+        parsed = {}
+    chosen = _payload_summary(parsed, lines)
+    if chosen is None or not _summary_ok(str(chosen.get('summary') or ''), cues):
+        retry = prompt + '\n上一次的摘要不能用。请重写这一段，读完所有行再写，不要照抄任何一行。'
+        try:
+            parsed = _call_json(caller, retry, required='beats')
+        except Exception as exc:  # noqa: BLE001
+            logger.info('story map summary retry skipped (%s)', type(exc).__name__)
+            parsed = {}
+        chosen = _payload_summary(parsed, lines)
+        if chosen is None or not _summary_ok(str(chosen.get('summary') or ''), cues):
+            chosen = None
+    return _beat_for_window(doc, first, last, chosen, position=position)
+
+
+def _keep_character(name: str) -> bool:
+    cleaned = (name or '').strip()
+    if not cleaned or cleaned in _BAD_NAMES or cleaned in _NAME_STOP:
+        return False
+    if any(char.isdigit() for char in cleaned) or '2B' in cleaned.upper():
+        return False
+    return True
+
+
 def build_story_map(
     entries: list[dict[str, Any]],
     *,
@@ -859,29 +1094,31 @@ def build_story_map(
     if not doc.rows:
         raise UserFacingError('没有可用字幕，无法整理剧情', code='timeline_empty')
     caller = llm or default_llm
-    text_len = sum(len(getattr(row, 'text', '') or '') for row in doc.rows)
-    long = len(doc.rows) > _LONG_ROWS or text_len > _LONG_CHARS
-    size = _LONG_WINDOW if long else (window or STORY_WINDOW)
-    spans = turn_aware_windows(doc, size)
-    if long:
-        spans = _split_long_spans(spans)
+    spans = scene_windows(doc.rows)
+    names = _recurring_names(doc.rows)
     collected: list[dict[str, Any]] = []
     saw_model = False
-    for first, last in spans:
+    for index, (first, last) in enumerate(spans):
+        before = '' if index == 0 else _clean_quote(str(doc.rows[spans[index - 1][1]].text or ''))
+        after = '' if index + 1 == len(spans) else _clean_quote(str(doc.rows[spans[index + 1][0]].text or ''))
+        if index == 0:
+            position = 'only' if len(spans) == 1 else 'first'
+        elif index + 1 == len(spans):
+            position = 'last'
+        else:
+            position = 'middle'
         try:
-            parsed = _call_json(caller, _window_prompt(doc, first, last, simplified=simplified), required='beats')
+            beat = _summarize_window(
+                doc, first, last, caller, simplified, names, before, after, position=position,
+            )
         except Exception as exc:  # noqa: BLE001 - one window must not sink the map
             logger.warning('story map window skipped (%s)', type(exc).__name__)
-            continue
-        saw_model = True
-        collected.extend(_ground_window(doc, first, last, parsed.get('beats'), simplified=simplified))
-    if collected:
-        collected = _fill_missing(doc, collected, caller, simplified)
-    source: Literal['llm', 'transcript'] = 'llm'
-    if not collected:
-        collected = _fallback_beats(doc)
-        source = 'transcript'
-    collected = _assign_ids(_cap(_dedupe(collected)))
+            beat = _beat_for_window(doc, first, last, None, position=position)
+        if beat['summary'] != _FAILED_SUMMARY:
+            saw_model = True
+        collected.append(beat)
+    source: Literal['llm', 'transcript'] = 'llm' if saw_model else 'transcript'
+    collected = _assign_ids(collected)
     logline = ''
     core_conflict = ''
     characters: list[dict[str, str]] = []
@@ -894,12 +1131,12 @@ def build_story_map(
             synth = {}
         logline = _clip(synth.get('logline'), 300)
         core_conflict = _clip(synth.get('core_conflict'), 200)
-        characters = _characters_from(synth.get('characters'), doc)
+        characters = [person for person in _characters_from(synth.get('characters'), doc) if _keep_character(person['name'])]
         _apply_links(collected, synth.get('links'))
     else:
-        characters = _characters_from([], doc)
+        characters = [person for person in _characters_from([], doc) if _keep_character(person['name'])]
     if not characters:
-        characters = _characters_from_beats(collected)
+        characters = [person for person in _characters_from_beats(collected) if _keep_character(person['name'])]
     row_lines = [row.text for row in doc.rows]
     logline, core_conflict, characters, collected = _finish_story_text(logline, core_conflict, characters, collected)
     if not _summary_ok(logline, row_lines):
@@ -907,9 +1144,14 @@ def build_story_map(
     if not _summary_ok(core_conflict, row_lines):
         core_conflict = _compose_conflict(collected, row_lines)
     ranked = [
-        beat for beat in sorted(collected, key=lambda beat: (-beat['importance'], beat['start']))
+        beat for beat in collected
         if _summary_ok(beat['summary'], row_lines)
     ]
+    ranked.sort(key=lambda beat: (
+        -float(beat['importance']),
+        -_ROLE_IMPORTANCE.get(str(beat['role']), 0.4),
+        float(beat['start']),
+    ))
     payload = {
         'version': 1,
         'status': 'completed',

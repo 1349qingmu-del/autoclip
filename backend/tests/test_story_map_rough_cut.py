@@ -93,37 +93,101 @@ def test_story_map_aligns_quotes_and_drops_hallucinated_timestamps():
     assert story.source == 'llm'
     assert story.logline.startswith('他说出真相')
     assert [item.name for item in story.characters] == ['他', '她']
-    assert [beat.summary for beat in story.beats] == [
-        '他说出藏起的真相',
-        '她决定离开',
-        '车站重逢后雨停了',
-    ]
-    opening = story.beats[0]
-    assert opening.start == pytest.approx(0.0)
-    assert opening.end == pytest.approx(5.0)
-    assert opening.start < 30
-    leaving = story.beats[1]
-    assert leaving.start == pytest.approx(5.4)
-    assert leaving.end == pytest.approx(8.2)
-    ending = story.beats[2]
-    assert ending.start == pytest.approx(12.0)
-    assert ending.end == pytest.approx(22.0)
+    assert story.beats[0].start_row == 0
+    assert story.beats[-1].end_row == 5
+    assert story.beats[0].start == pytest.approx(0.0)
+    assert story.beats[-1].end == pytest.approx(22.0)
+    covered = []
+    for earlier, later in zip(story.beats, story.beats[1:]):
+        assert earlier.end_row + 1 == later.start_row
+        assert earlier.end <= later.start + 0.05
+        covered.append(earlier)
     assert '幻觉' not in ' '.join(beat.summary for beat in story.beats)
-    by_id = {beat.id: beat for beat in story.beats}
-    assert by_id['b1'].cause_of == ['b2']
-    assert 'ghost' not in by_id['b1'].cause_of
-    assert by_id['b2'].caused_by == ['b1']
-    assert by_id['b2'].cause_of == ['b3']
-    assert story.highlights[0] == 'b2'
+    assert '真相' in story.beats[0].summary and '离开' in story.beats[0].summary
+    assert story.highlights == ['b1']
     assert all(beat.start < 100 for beat in story.beats)
 
 
+def test_contiguous_windows_cover_every_row_and_highlights_are_not_the_first_n():
+    from backend.services.studio.story_map import scene_windows, _FAILED_SUMMARY
+    rows = []
+    clock = 0.0
+    for index in range(90):
+        if index and index % 30 == 0:
+            clock += 12
+        rows.append({'start': clock, 'end': clock + 2.0, 'text': f'第{index}句，有人把一件具体的事做完了。'})
+        clock += 2.4
+
+    class _Row:
+        def __init__(self, start, end, text):
+            self.start, self.end, self.text = start, end, text
+
+    windows = scene_windows([_Row(item['start'], item['end'], item['text']) for item in rows])
+    assert windows[0][0] == 0 and windows[-1][1] == len(rows) - 1
+    for earlier, later in zip(windows, windows[1:]):
+        assert earlier[1] + 1 == later[0]
+    assert len(windows) <= 80
+
+    def llm(prompt: str) -> str:
+        if '核心冲突' in prompt or '因果关系' in prompt:
+            return json.dumps({
+                'logline': '事情从开头一直做到最后，中间出现了一次真正的转折。',
+                'core_conflict': '有人想拦住这件事。',
+                'characters': [{'name': '对方', 'description': '不该出现'}, {'name': '阿妍', 'description': '把事情做完的人'}],
+            }, ensure_ascii=False)
+        if '上一次的摘要不能用' in prompt:
+            return json.dumps({
+                'summary': '有人把这一整段里的事做完了，局面因此变了。',
+                'key_quote': '有人把一件具体的事做完了[p22.0s]',
+                'role': 'climax',
+                'importance': 0.95,
+            }, ensure_ascii=False)
+        if '第60句' in prompt:
+            return json.dumps({
+                'summary': '第60句只是开头。',
+                'key_quote': '第60句，有人把一件具体的事做完了',
+                'role': 'rising',
+                'importance': 0.5,
+            }, ensure_ascii=False)
+        return json.dumps({
+            'summary': '有人按顺序把这段里的事做完了。',
+            'key_quote': '有人把一件具体的事做完了',
+            'role': 'rising',
+            'importance': 0.4,
+        }, ensure_ascii=False)
+
+    story = build_story_map(rows, llm=llm)
+    assert story.beats[0].start_row == 0
+    assert story.beats[-1].end_row == len(rows) - 1
+    for earlier, later in zip(story.beats, story.beats[1:]):
+        assert earlier.end_row + 1 == later.start_row
+        assert earlier.end <= later.start + 0.05
+    assert len(story.beats) == len(windows)
+    assert all(beat.summary != _FAILED_SUMMARY for beat in story.beats)
+    assert story.highlights[0] != 'b1'
+    assert '对方' not in [person.name for person in story.characters]
+    assert any(person.name == '阿妍' for person in story.characters)
+    assert all('[p22.0s]' not in beat.key_quote for beat in story.beats)
+
+
 def test_story_map_windows_cover_a_long_transcript_without_raw_timestamps():
-    story = build_story_map(_entries(), llm=_llm, window=WindowSize(6, 1, 400, 'test'))
+    rows = []
+    clock = 0.0
+    for index in range(90):
+        # A pause every 30 cues splits the hour into several minute-scale windows.
+        if index and index % 30 == 0:
+            clock += 12
+        rows.append({'start': clock, 'end': clock + 2.0, 'text': f'第{index}句，有人把一件具体的事做完了。'})
+        clock += 2.4
+    story = build_story_map(rows, llm=_llm, window=WindowSize(6, 1, 400, 'test'))
     assert len(story.beats) >= 2
-    assert story.beats == sorted(story.beats, key=lambda beat: beat.start)
+    assert story.beats[0].start_row == 0
+    assert story.beats[-1].end_row == len(rows) - 1
+    for earlier, later in zip(story.beats, story.beats[1:]):
+        assert earlier.end_row + 1 == later.start_row
+        assert earlier.end <= later.start + 0.05
     assert {beat.id for beat in story.beats} == {f'b{i}' for i in range(1, len(story.beats) + 1)}
-    assert all(0 <= beat.start < beat.end <= 22.5 for beat in story.beats)
+    assert len(story.beats) <= 80
 
 
 def test_story_map_falls_back_to_transcript_when_the_model_returns_nothing():
@@ -158,7 +222,7 @@ def test_story_map_keeps_the_opening_and_writes_simplified_events():
             }, ensure_ascii=False)
         if '请重写这一段' in prompt and ('死了' in prompt or '刚不是' in prompt or '剛不是' in prompt):
             return json.dumps({'beats': [{
-                'summary': '她刚醒过来，发现自己刚才死了一次，魂穿到了乡下少女身上。',
+                'summary': '她刚醒过来，发现自己刚才死了一次，后来又发现密码是自己设计的。',
                 'key_quote': '我刚不是死了吗',
                 'start_quote': '我刚不是死了吗',
                 'end_quote': '魂穿到了一个在乡下生活了十八年的少女身上',
@@ -257,9 +321,8 @@ def test_long_story_map_chunks_retries_json_and_drops_subtitle_fragments():
     assert calls['n'] >= 4
     assert story.source == 'llm'
     assert story.core_conflict
-    assert '聖' not in story.beats[0].key_quote and '兒' not in story.beats[0].key_quote
-    assert '儿子' in story.beats[0].key_quote
-    assert '冲突' in ' '.join(story.beats[0].highlights)
+    assert all('著' not in beat.key_quote and '兒' not in beat.key_quote for beat in story.beats)
+    assert any('冲突' in ' '.join(beat.highlights) for beat in story.beats)
     assert all(not re.fullmatch(r'终于笑笑\d*', beat.summary) for beat in story.beats)
     assert all(len(re.sub(r'\s+', '', beat.summary)) > 6 for beat in story.beats)
     assert story.beats == sorted(story.beats, key=lambda beat: beat.start)
@@ -291,27 +354,21 @@ def test_gap_placeholder_fragment_logline_overlap_and_zhu():
                 'core_conflict': '终于笑笑。五年间为我们。',
                 'characters': [],
             }, ensure_ascii=False)
-        if '请重写这一段' in prompt:
-            return '{"beats":[]}'
-        if '最后她把信烧了' in prompt:
-            return json.dumps({'beats': [{
-                'summary': '她把信烧了，两个人从此不再提起这件事。',
-                'key_quote': '最后她把信烧了',
-                'start_quote': '最后她把信烧了，两个人再也不提这件事',
-                'end_quote': '最后她把信烧了，两个人再也不提这件事',
-                'role': 'climax',
-                'importance': 0.92,
-                'highlights': ['反转'],
-            }]}, ensure_ascii=False)
-        return '{"beats":[]}'
+        return json.dumps({
+            'summary': '终于笑笑。五年间为我们。',
+            'key_quote': '终于笑笑[p22.0s]',
+            'role': 'rising',
+            'importance': 0.2,
+        }, ensure_ascii=False)
 
     story = build_story_map(entries, llm=llm, window=WindowSize(600, 20, 8000, 'test'), language='zh')
     assert story.beats[0].summary == _FAILED_SUMMARY
+    assert story.beats[0].start_row == 0 and story.beats[-1].end_row == len(entries) - 1
     assert story.beats[0].id not in story.highlights
     assert '终于笑笑' not in story.logline
-    assert '终于笑笑' not in story.core_conflict
-    assert story.highlights
+    assert '终于笑笑' not in (story.core_conflict or '')
     assert all(beat.summary != _FAILED_SUMMARY for beat in story.beats if beat.id in story.highlights)
+    assert '[p22.0s]' not in ' '.join(beat.key_quote for beat in story.beats)
     overlapped = _resolve_overlaps([
         {'start': 0, 'end': 10, 'summary': '甲把信交给了乙，事情因此变了。', 'importance': 0.4},
         {'start': 8, 'end': 16, 'summary': '乙当众拆开了信，两人吵了起来。', 'importance': 0.8},
@@ -587,7 +644,7 @@ def test_story_map_and_rough_cut_api(api):
     draft = created.json()
     assert draft['origin'] == 'rough_cut'
     assert draft['title'] == '雨夜里的重逢'
-    assert len(draft['scenes']) >= 2
+    assert len(draft['scenes']) >= 1
     assert draft['scenes'][0]['role'] == 'hook'
     assert [scene['role'] for scene in draft['scenes']].count('hook') == 1
     workspace = client.get('/studio/p1').json()
