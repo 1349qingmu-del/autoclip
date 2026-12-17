@@ -400,6 +400,52 @@ def test_prompt_eval_below_context_is_not_discarded(monkeypatch):
     assert seen['num_ctx'] > 2379
 
 
+def test_truncated_overview_keeps_logline_and_names_stay_people():
+    from backend.services.studio.story_map import (
+        _is_fragment_summary, _parse_json, _recurring_names,
+    )
+    cut_off = (
+        '{"logline":"荣愿解开了佩老师的题，后来两人起了冲突。","core_conflict":"佩老师忌惮荣愿。",'
+        '"characters":[{"name":"荣愿","description":"学生"},{"name":"佩老'
+    )
+    parsed = _parse_json(cut_off)
+    assert parsed['logline'].startswith('荣愿解开')
+    assert parsed['core_conflict'].startswith('佩老师')
+    assert parsed['characters'][0]['name'] == '荣愿'
+    assert _parse_json('{"name":"发生争","description":"词碎片"}') == {}
+    sentence = '佩老师给荣愿布置了一道难题，荣愿竟然解出来了，引发佩老师的嫉妒和计划。'
+    assert _is_fragment_summary(sentence, ['佩老师出了一道题']) is False
+    assert _is_fragment_summary('揭示特殊身份', []) is True
+
+    class _Row:
+        def __init__(self, text):
+            self.text = text
+
+    rows = [
+        _Row('当初我与先生说过这句话'),
+        _Row('当初我与先生又说了一遍'),
+        _Row('的荣家大小姐回来了'),
+        _Row('我说姐姐你怎么了'),
+        _Row('小云向荣小姐问了一句'),
+        _Row('荣小姐说她知道了'),
+        _Row('荣小姐问他还记不记得'),
+    ]
+    names = _recurring_names(rows)
+    assert '荣小姐' in names
+    assert '当初我与先生' not in names
+    assert '的荣家大小姐' not in names
+    assert '我说姐姐' not in names
+    assert '你怎么' not in names
+    assert '小云向荣小姐' not in names
+    from backend.services.studio.story_map import _pick_highlights
+    flat = _pick_highlights([
+        {'id': 'b1', 'summary': '有人按顺序把这段里的事做完了。', 'importance': 0.5, 'start': 0, 'role': 'setup'},
+        {'id': 'b2', 'summary': '她决定把信烧掉，事情因此反转。', 'importance': 0.5, 'start': 40, 'role': 'rising'},
+        {'id': 'b3', 'summary': '大家各自回家。', 'importance': 0.5, 'start': 80, 'role': 'resolution'},
+    ])
+    assert [beat['id'] for beat in flat] == ['b2']
+
+
 def test_empty_transcript_is_refused():
     from backend.core.failure_codes import UserFacingError
     with pytest.raises(UserFacingError):
