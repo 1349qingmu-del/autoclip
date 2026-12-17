@@ -87,7 +87,9 @@ class Scene(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
     id: str = Field(pattern=r'^[a-zA-Z0-9_-]+$', min_length=1, max_length=100)
     label: str = Field(default='片段', max_length=120)
-    role: Literal['main', 'hook'] | None = None
+    # `main` / `hook` are the original single-clip roles. Narrative rough cuts also use
+    # intro / body / climax / outro. Export and hook picking treat every non-hook role as body.
+    role: Literal['main', 'hook', 'intro', 'body', 'climax', 'outro'] | None = None
     start: float = Field(ge=0)
     end: float = Field(gt=0)
     evidence: str = Field(default='', max_length=1000)
@@ -545,6 +547,8 @@ class ImportOptions(BaseModel):
     branding: BrandingOptions = Field(default_factory=BrandingOptions)
     source_window: SourceWindow | None = None
     skip_transcription: bool = False
+    # Import the source and subtitles only, then stop so the user can write a story rough cut.
+    story_cut: bool = False
 
     @field_validator('language', mode='before')
     @classmethod
@@ -631,7 +635,7 @@ def import_project_data(name, options, *, url=None, browser=None):
     from backend.schemas.project import ProjectCreate, ProjectType
     return ProjectCreate(name=name, project_type=ProjectType.DEFAULT, source_url=url, settings={
         'creative': {'goal': options.goal}, 'smart_import': options.model_dump(),
-        'import_staging': not options.auto_start, 'creative_browser': browser,
+        'import_staging': not options.auto_start and not options.story_cut, 'creative_browser': browser,
         'platforms': options.platforms, 'brand_outro_enabled': options.branding.outro_enabled,
         **({'output_captions_enabled': False} if getattr(options, 'skip_transcription', False) else {}),
     })

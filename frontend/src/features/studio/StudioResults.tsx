@@ -39,7 +39,9 @@ import { followOutputLeave } from './overrides'
 import FailureHint from '../diagnostics/FailureHint'
 import { nextLiveFailure } from '../diagnostics/failureHintPolicy'
 
+import StoryMapPanel from './editor/StoryMapPanel'
 import './studio.css'
+import './editor/styles/workbench-inspector.css'
 import './quick-output.css'
 
 const REPLAY_SOURCE_LABELS: Record<string, string> = {
@@ -125,6 +127,12 @@ export default function StudioResults({ project, onReload }: { project: Project;
   const sourceDuration=workspace.plan?.source_duration ?? workspace.analysis?.coverage?.duration
   const managed = visual || !!project.settings?.smart_import || !!project.processing_config?.smart_import
   const automatic = !!workspace.generation?.auto_start
+  const storyCut = !!(
+    workspace.generation?.story_cut
+    || workspace.analysis?.story_cut
+    || (project.settings as { smart_import?: { story_cut?: boolean } } | undefined)?.smart_import?.story_cut
+    || (project.processing_config as { smart_import?: { story_cut?: boolean } } | undefined)?.smart_import?.story_cut
+  )
   const variants = workspace.output_variants || []
   const variantDraftIds = new Set(variants.map(v => v.draft_id).filter(Boolean))
   const shortHighlightsOnly = workspace.generation?.status === 'partial'
@@ -365,6 +373,15 @@ export default function StudioResults({ project, onReload }: { project: Project;
     {(managed || !!workspace.plan) && !automatic && workspace.analysis?.status === 'awaiting_confirmation' && workspace.plan &&
       <PlanSummary key={workspace.plan.id} projectId={project.id} plan={workspace.plan} remake
         status={workspace.analysis.status} onChanged={refresh} />}
+    <section className="studio-story-page">
+      <StoryMapPanel
+        projectId={project.id}
+        preparing={storyCut && workspace.analysis?.status === 'running'}
+        preparingLabel={workspace.analysis?.message || ''}
+        onSeek={beat => setPreview({ id: beat.id, label: beat.summary, start: beat.start, end: beat.end, evidence: beat.key_quote })}
+        onDraft={draft => navigate(`/project/${project.id}/studio/${draft.id}`)}
+      />
+    </section>
     {automatic && workspace.generation?.skipped?.map(item=><p key={item.strategy_id} className="studio-output-hint">{t('未生成 {{platform}}：{{reason}}', { platform: platformLabel(item.strategy_id), reason: t(item.reason) })}</p>)}
     {!(workspace.analysis?.status==='awaiting_confirmation' && !variants.length && !workspace.drafts.length && !project.clips?.length && !project.collections?.length) && <Section title={t("剪辑与成片")} count={project.clipsIncomplete && !automatic && !showDraftList ? undefined : resultCount} description={[REPLAY_SOURCE_LABELS[workspace.import_source || (workspace.material_origin === 'obs' ? 'obs' : '')], automatic ? ((incompletePackaging || shortHighlightsOnly || (workspace.generation?.status === 'completed' && (workspace.generation?.not_redone_failed_count ?? 0) > 0)) ? generationDescription : undefined) : showDraftList ? (sourceDuration != null ? t('原素材 {{duration}}', { duration: fmtDuration(sourceDuration) }) : undefined) : undefined].filter(Boolean).join(' · ') || undefined} right={<div className="studio-actions">
         {automatic && workspace.plan?.content_type === 'gameplay' && <GameplayReview key={project.id} projectId={project.id} variants={variants} drafts={workspace.drafts} />}
@@ -383,7 +400,7 @@ export default function StudioResults({ project, onReload }: { project: Project;
           ].filter(Boolean).join(' · ')
           return line ? <p className="studio-muted">{line}</p> : null
         })()}
-        {workspace.analysis?.phase==='screening'&&!automatic ? t("识别完成后，请确认要制作的类型；现在还不会开始剪辑。") : null}
+        {workspace.analysis?.phase==='screening'&&!automatic&&!storyCut ? t("识别完成后，请确认要制作的类型；现在还不会开始剪辑。") : null}
         <div className="studio-actions" style={{ marginTop: 8 }}>
           <Btn size="sm" variant="text" disabled={!!busy} loading={busy === 'cancel-project'} onClick={() => void act('cancel-project', async () => { await studioApi.cancel(project.id); onReload() })}>
             {t('停止制作')}
@@ -423,7 +440,7 @@ export default function StudioResults({ project, onReload }: { project: Project;
       {error && <div className="ac-empty"><b>{t("成片草稿加载失败")}</b>{t(error)}<Btn onClick={refresh}>{t("重试")}</Btn></div>}
       <div className="ac-grid-3 studio-result-grid">{[...variants].sort((a, b) => Number(a.status === 'on_demand') - Number(b.status === 'on_demand')).map(variant => <OutputVariantCard key={variant.id} projectId={project.id} variant={variant} draft={variantDraft(variant.draft_id)} job={variantJob(variant.render_job_id)} billable={billable > 0} recommendation={{ recommended_template: workspace.generation?.recommended_template, accepted_recommendation: workspace.generation?.accepted_recommendation }} onRetry={()=>act(`retry-${variant.id}`, async()=>{await studioApi.retryOutputVariant(project.id, variant.id)})} onProduce={()=>act(`produce-${variant.id}`, async()=>{await studioApi.produceOutputVariant(project.id, variant.id, variant.strategy_id)})}/>)}{visibleStandaloneDrafts.map(d => <DraftResultCard key={d.id} projectId={project.id} draft={d} jobs={workspace.jobs}
         onEdit={()=>navigate(`/project/${project.id}/studio/${d.id}`)} allowExport={!hideLegacy} onExport={()=>{ noteLegacy('export_confirm'); setExporting(d) }} onHistory={()=>setHistory(true)} />)}</div>
-      {project.status!=='processing'&&!project.clipsIncomplete&&!loading&&!error&&!taskFailed&&workspace.generation?.status!=='rendering'&&!variants.length&&!workspace.drafts.length&&!project.clips?.length&&!project.collections?.length&&workspace.analysis?.status!=='running'&&!sourceUnusable&&!cookieRecovery&&<div className="ac-empty"><b>{t("暂时没有可用成片")}</b>{managed?t("可以重试，或修改制作方案。"):t("可调整最低评分后重试内容处理。")}</div>}
+      {!storyCut && project.status!=='processing'&&!project.clipsIncomplete&&!loading&&!error&&!taskFailed&&workspace.generation?.status!=='rendering'&&!variants.length&&!workspace.drafts.length&&!project.clips?.length&&!project.collections?.length&&workspace.analysis?.status!=='running'&&!sourceUnusable&&!cookieRecovery&&<div className="ac-empty"><b>{t("暂时没有可用成片")}</b>{managed?t("可以重试，或修改制作方案。"):t("可调整最低评分后重试内容处理。")}</div>}
     </Section>}
     {showMorePlatform && genDone && <div className="studio-more-platform" role="status" data-testid="t1-more-platform">
       <p className="studio-muted">{morePlatformId === 'xiaohongshu' ? t('也可以再做一个小红书版本') : morePlatformId === 'youtube_shorts' ? t('也可以再做一个 Shorts 版本') : t('也可以再做一个{{platform}}版本', { platform: morePlatformLabel })}</p>

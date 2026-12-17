@@ -521,7 +521,9 @@
   flex: 0 0 auto;
   display: flex;
   align-items: center;
+  gap: 8px;
 }
+.ac-launcher-story-hint { margin: 8px 0 0; }
 .ac-launcher-cta .ac-btn--cta {
   height: 36px;
   padding: 0 20px;
@@ -595,6 +597,8 @@
   .ac-launcher-cta {
     width: 100%;
   }
+  .ac-launcher-cta { flex-direction: column; align-items: stretch; }
+  .ac-launcher-cta .ac-btn,
   .ac-launcher-cta .ac-btn--cta {
     width: 100%;
   }

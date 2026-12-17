@@ -5,6 +5,27 @@ const path = require('node:path')
 
 const read = rel => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8')
 
+test('a story rough cut stays on the project page, including older staged saves', () => {
+  const routing = read('src/features/studio/importRouting.ts')
+  const results = read('src/features/studio/StudioResults.tsx')
+  const detail = read('src/pages/ProjectDetailPage.tsx')
+  assert.match(routing, /smart\.story_cut === true/)
+  assert.match(detail, /needsImportConfirmation\(currentProject\)/)
+  assert.match(results, /smart_import\?\.story_cut/)
+  assert.match(results, /preparing=\{storyCut && workspace\.analysis\?\.status === 'running'\}/)
+  assert.match(results, /phase==='screening'&&!automatic&&!storyCut/)
+})
+
+test('import screen can start a story rough cut without generating clips', () => {
+  const source = read('src/features/studio/CreativeImport.tsx')
+  assert.match(source, /data-testid="launcher-story-cut-btn"/)
+  assert.match(source, /data-testid="story-cut-submit"/)
+  assert.match(source, /t\('studio\.import\.story_cut'\)/)
+  assert.match(source, /storyCut \? 'false' : 'true'/)
+  assert.match(source, /story_cut/)
+  assert.match(source, /t\("生成成片"\)/)
+})
+
 test('L2 Studio Workbench routing and entrypoints are wired across Home, Project, and App', () => {
   const app = read('src/App.tsx')
   const detail = read('src/pages/ProjectDetailPage.tsx')
@@ -26,6 +47,8 @@ test('StudioEditor wires 2-column Clip Editor, continuous playback, crop drag, a
   assert.match(editor, /studio-wb-body--2col/)
   assert.match(editor, /<EditorPanelDivider width=\{inspectorWidth\}/)
   assert.match(editor, /TimelineStrip/)
+  assert.match(editor, /onMoveScene/)
+  assert.match(editor, /moveScene/)
   assert.match(editor, /EditorInspector/)
   assert.match(persistence, /AUTOSAVE_DELAY_MS = 1500/)
   assert.match(persistence, /sentSnapshot: currentSnap/)
@@ -40,6 +63,8 @@ test('EditorInspector includes 9:16 vertical template cards, 3 lean MECE tabs (F
   assert.match(inspector, /value: 'frame'/)
   assert.match(inspector, /value: 'captions'/)
   assert.match(inspector, /value: 'cover'/)
+  assert.match(inspector, /value: 'story'/)
+  assert.match(inspector, /StoryMapPanel/)
   assert.doesNotMatch(inspector, /value: 'hook'/)
   assert.match(inspector, /studio-wb-tpl-thumb-916/)
   assert.match(inspector, /posterForTemplate/)

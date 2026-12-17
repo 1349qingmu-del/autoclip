@@ -1,7 +1,9 @@
 """HTTP client/proxy helpers, timeout budgets, thinking-mode guards, and token-param adapters."""
+import contextvars
 import re
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, Dict, Optional
 
 from backend.core.failure_logging import failure_logger
@@ -419,14 +421,53 @@ def _native_llm_response(resp: Any, model: str) -> LLMResponse:
     raise error
 
 
+_llm_call_timeout: contextvars.ContextVar[float | None] = contextvars.ContextVar('llm_call_timeout', default=None)
+
+
+@contextmanager
+def llm_call_timeout(seconds: float | None):
+    """Bound one logical model call. Narration uses this so a runaway reply cannot sit for ten minutes."""
+    token = _llm_call_timeout.set(None if seconds is None else float(seconds))
+    try:
+        yield
+    finally:
+        _llm_call_timeout.reset(token)
+
+
+def current_llm_call_timeout() -> float | None:
+    value = _llm_call_timeout.get()
+    if value is None or value <= 0:
+        return None
+    return float(value)
+
+
 def _budget_request_timeout(default_read: float):
-    """Per-request read timeout while a clip job is running. ``None`` outside a job."""
+    """Per-request read timeout while a clip job is running, or the narration cap when one is set."""
+    override = current_llm_call_timeout()
+    if override is not None:
+        return _openai_timeout(override, connect=min(LLM_CONNECT_TIMEOUT_SEC, override))
     from backend.core.job_budget import clip_job_active, clip_job_read_timeout
 
     if not clip_job_active():
         return None
     read = clip_job_read_timeout(default_read)
     return _openai_timeout(read, connect=min(LLM_CONNECT_TIMEOUT_SEC, read))
+
+
+def local_output_cap(base_url: Optional[str], request: Dict[str, Any]) -> Dict[str, Any]:
+    """Mirror ``max_tokens`` to Ollama's ``num_predict`` on local servers. Other hosts are unchanged."""
+    if not is_local_url(base_url):
+        return request
+    cap = request.get('max_tokens')
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        return request
+    guarded = dict(request)
+    extra = dict(guarded.get('extra_body') or {})
+    options = dict(extra.get('options') or {})
+    options.setdefault('num_predict', cap)
+    extra['options'] = options
+    guarded['extra_body'] = extra
+    return guarded
 
 
 # OpenAI 官方的推理型号（o 系列、gpt-5 及以后）不认 max_tokens，返回 400 要求改用

@@ -18,6 +18,8 @@ from backend.core.llm_providers_parts.http_and_guards import (
     OPENAI_COMPATIBLE_PLACEHOLDER_KEY,
     OPENAI_OFFICIAL_BASE_URL,
     _budget_request_timeout,
+    current_llm_call_timeout,
+    local_output_cap,
     _ollama_thinking_chat_kwargs,
     _openai_timeout,
     _rejects_response_format_400,
@@ -230,7 +232,9 @@ class OpenAIProvider(LLMProvider):
             payload = lp.token_param_kwargs(
                 model,
                 self.base_url,
-                _ollama_thinking_chat_kwargs(
+                local_output_cap(
+                    self.base_url,
+                    _ollama_thinking_chat_kwargs(
                     self.base_url,
                     guarded_chat_kwargs(
                         self.base_url,
@@ -243,6 +247,7 @@ class OpenAIProvider(LLMProvider):
                             getattr(self, "kwargs", {}),
                         ),
                     ),
+                    ),
                 ),
             )
             # A long think used to die on a silent socket. Stream when the host
@@ -253,7 +258,10 @@ class OpenAIProvider(LLMProvider):
 
             request_timeout = _budget_request_timeout(LLM_READ_TIMEOUT_SEC)
             client = self.client
-            if request_timeout is not None and current_stage() == "packaging":
+            if current_llm_call_timeout() is not None:
+                # A narration cap must not be retried by the SDK into another multi-minute wait.
+                client = self.client.with_options(max_retries=0)
+            elif request_timeout is not None and current_stage() == "packaging":
                 # SDK retries reuse the original read timeout. A second POST can consume
                 # the time reserved for captions before a stream handle even exists.
                 client = client.with_options(max_retries=0)

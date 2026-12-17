@@ -67,3 +67,6 @@ mcp==2.1.1
 
 # 崩溃上报（DSN 未配置时 no-op）
 sentry-sdk==2.69.2
+
+# Narration rough-cut voiceover. Edge TTS needs no API key; synthesis fails closed when offline.
+edge-tts>=7.4.2

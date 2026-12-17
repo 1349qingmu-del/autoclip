@@ -34,9 +34,10 @@ import TemplateCloneModal from '../TemplateCloneModal'
 import type { FramingState } from '../DraftSettingsPanel'
 import { copyText } from '../outputShare'
 import FullTranscriptEditor from './FullTranscriptEditor'
+import StoryMapPanel from './StoryMapPanel'
 import { buildOpeningHeadlinePatch, captionKey, cuesInPlaybackOrder, cuesInScenes, formatTranscriptText, replaceTranscriptText, upsertEditableCueText, withoutEndingPunctuation, type SubtitlePreviewPosition } from './virtualTimeline'
 
-export type InspectorTab = 'frame' | 'captions' | 'cover'
+export type InspectorTab = 'frame' | 'captions' | 'cover' | 'story'
 
 const PlusSvg = () => (
   <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -85,6 +86,9 @@ export default function EditorInspector({
   onTrimLastCue,
   otherDraftCount = 0,
   onApplyCaptionStyleToProject,
+  projectId,
+  onSeekStory,
+  onRoughCut,
 }: {
   draft: Draft
   patch: (changes: Partial<Draft>, coalesceKey?: string) => void
@@ -114,6 +118,9 @@ export default function EditorInspector({
   onTrimLastCue: () => void
   otherDraftCount?: number
   onApplyCaptionStyleToProject?: () => Promise<number>
+  projectId: string
+  onSeekStory?: (time: number) => void
+  onRoughCut?: (draft: Draft) => void
 }) {
   const [innerTab, setInnerTab] = useState<InspectorTab>('frame')
   const [galleryOpen, setGalleryOpen] = useState(false)
@@ -315,7 +322,7 @@ export default function EditorInspector({
 
   return (
     <aside id="studio-workbench-inspector" className="studio-wb-inspector" aria-label={t('成片设置')}>
-      <div className="studio-wb-inspector-tabs studio-wb-inspector-tabs--3">
+      <div className="studio-wb-inspector-tabs studio-wb-inspector-tabs--4">
         <Segmented
           size="sm"
           ariaLabel={t('成片设置')}
@@ -324,6 +331,7 @@ export default function EditorInspector({
             { value: 'frame', label: t('画面') },
             { value: 'captions', label: t('字幕') },
             { value: 'cover', label: t('封面') },
+            { value: 'story', label: t('studio.story_map.tab') },
           ]}
           onChange={value => setTab(value as InspectorTab)}
         />
@@ -781,6 +789,12 @@ export default function EditorInspector({
               )}
             </div>
           </div>
+        ) : tab === 'story' ? (
+          <StoryMapPanel
+            projectId={projectId}
+            onSeek={beat => onSeekStory?.(beat.start)}
+            onDraft={onRoughCut}
+          />
         ) : (
           <div className="studio-wb-stack">
             {coverControl ?? (

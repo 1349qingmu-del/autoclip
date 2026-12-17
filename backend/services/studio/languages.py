@@ -350,6 +350,26 @@ def normalize_target_languages(
     return items or ['source']
 
 
+def wants_simplified_chinese(language: str | None, sample: str = '') -> bool:
+    """Simplified Chinese is the default for zh, and for an unset source when the words are Chinese.
+
+    Explicit Traditional Chinese stays Traditional. Japanese and Korean are left alone.
+    """
+    norm = normalize_language(language, allow_source=True) if language else None
+    if norm == 'zh-Hant':
+        return False
+    if norm == 'zh':
+        return True
+    if norm not in (None, 'source'):
+        return False
+    if not sample:
+        return False
+    cjk = len(CJK_RE.findall(sample))
+    kana = len(KANA_RE.findall(sample))
+    hangul = len(HANGUL_RE.findall(sample))
+    return cjk >= 8 and cjk > kana * 4 and cjk > hangul * 4
+
+
 def get_language_spec(code: str | None) -> LanguageSpec | None:
     norm = normalize_language(code)
     return _SPECS_BY_CODE.get(norm) if norm else None
