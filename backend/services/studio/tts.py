@@ -63,6 +63,21 @@ def probe_duration(path: Path) -> float:
     return duration
 
 
+def _call_with_retries(action, attempts: int = 3) -> None:
+    """Retry a dropped TTS connection. A missing component still fails immediately."""
+    last: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            action()
+            return
+        except UserFacingError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - connection drops are worth another try
+            last = exc
+            logger.warning('edge tts failed (%s) attempt=%s', type(exc).__name__, attempt + 1)
+    raise UserFacingError('配音服务暂时连不上，请检查网络后重试') from last
+
+
 def _edge_save(text: str, voice: str, rate: str, dest: Path) -> None:
     try:
         import edge_tts
@@ -74,13 +89,12 @@ def _edge_save(text: str, voice: str, rate: str, dest: Path) -> None:
         communicate = edge_tts.Communicate(text, voice, rate=rate)
         await communicate.save(str(dest))
 
-    try:
+    def once() -> None:
+        if dest.exists():
+            dest.unlink()
         asyncio.run(_run())
-    except UserFacingError:
-        raise
-    except Exception as exc:  # noqa: BLE001 - network and service failures become one sentence
-        logger.warning('edge tts failed (%s)', type(exc).__name__)
-        raise UserFacingError('配音服务暂时连不上，请检查网络后重试') from exc
+
+    _call_with_retries(once)
     if not dest.is_file() or dest.stat().st_size < 64:
         raise UserFacingError('配音服务暂时连不上，请检查网络后重试')
 

@@ -68,6 +68,53 @@ def test_narration_plan_is_one_script_and_ignores_fake_timestamps():
     assert plan.segments[0].end - plan.segments[0].start >= 1.5
 
 
+def test_selected_beats_limit_footage_and_cold_open_reorders_it():
+    beats = [
+        StoryBeat(id='b1', role='setup', summary='开头他把秘密说出来', key_quote='秘密', start=0, end=10, start_row=0, end_row=2, importance=0.4),
+        StoryBeat(id='b2', role='rising', summary='中间她离开了家', key_quote='离开', start=20, end=30, start_row=3, end_row=5, importance=0.5),
+        StoryBeat(id='b3', role='climax', summary='最后雨停了他们重逢', key_quote='重逢', start=40, end=55, start_row=6, end_row=8, importance=0.95),
+    ]
+    story = StoryMap(logline='他从秘密讲到重逢。', beats=beats, duration_sec=55)
+    entries = [
+        {'start': 0, 'end': 3, 'text': '开头他说出了藏着的秘密。'},
+        {'start': 3, 'end': 6, 'text': '那把钥匙一直在抽屉里。'},
+        {'start': 6, 'end': 10, 'text': '谁也没有再提起这件事。'},
+        {'start': 20, 'end': 23, 'text': '中间她决定离开这个家。'},
+        {'start': 23, 'end': 26, 'text': '她没有吵架只是走了。'},
+        {'start': 26, 'end': 30, 'text': '门在她身后关上了。'},
+        {'start': 40, 'end': 45, 'text': '最后他们在车站重逢。'},
+        {'start': 45, 'end': 50, 'text': '他道歉她没有说话。'},
+        {'start': 50, 'end': 55, 'text': '火车开走的时候雨停了。'},
+    ]
+    prompts: list[str] = []
+
+    def llm(prompt: str) -> str:
+        prompts.append(prompt)
+        return _PROSE
+
+    def inside(segment, lo, hi) -> bool:
+        return lo - 0.05 <= segment.start <= hi + 0.05 and lo - 0.05 <= segment.play_start <= hi + 0.05 and segment.end <= hi + 0.05 and segment.play_end <= hi + 0.05
+
+    narrowed = build_narration_plan(
+        story, entries, llm=llm, target_duration=20, order='chronological', beat_ids=['b1', 'b3'],
+    )
+    assert narrowed.segments
+    assert all(inside(segment, 0, 10) or inside(segment, 40, 55) for segment in narrowed.segments)
+    assert any(segment.start < 10 for segment in narrowed.segments)
+    assert any(segment.start >= 40 for segment in narrowed.segments)
+    assert prompts and all('离开这个家' not in prompt for prompt in prompts)
+    assert any('藏着的秘密' in prompt or '抽屉' in prompt for prompt in prompts)
+    assert any('雨停了' in prompt for prompt in prompts)
+
+    prompts.clear()
+    chronological = build_narration_plan(story, entries, llm=llm, target_duration=20, order='chronological')
+    cold = build_narration_plan(story, entries, llm=llm, target_duration=20, order='cold_open')
+    assert chronological.segments[0].start < 10
+    assert cold.segments[0].start >= 40
+    assert cold.segments[0].start > chronological.segments[0].start
+    assert any(segment.start < cold.segments[0].start for segment in cold.segments[1:])
+
+
 def test_narration_falls_back_when_the_model_does_not_write():
     plan = build_narration_plan(_story(), _entries(), style='casual', llm=lambda _prompt: '首先，用户要求我解释这段任务', target_duration=60)
     assert plan.plan_source == 'fallback'
@@ -711,14 +758,20 @@ def test_empty_fallback_is_retried_inside_the_job(tmp_path, monkeypatch):
             'run_id': 'run4',
             '_kept_script': '她上次把故事讲完了。',
             '_kept_segments': [kept_segment.model_dump()],
+            '_kept_video_rel': 'narration/rough.mp4',
+            '_kept_srt_rel': 'narration/narration.srt',
+            '_kept_draft_id': 'draft-keep',
         },
     })
     run_narration_job('retry-error', 'run4', request)
     survived = store.read('retry-error')['narration']
-    assert survived['status'] == 'completed'
+    assert survived['status'] == 'rendered'
     assert '她上次把故事讲完了' in survived['script']
     assert '已保留上一次的解说' in survived['message']
     assert survived['segments']
+    assert survived['video_rel'] == 'narration/rough.mp4'
+    assert survived['draft_id'] == 'draft-keep'
+    assert survived['srt_rel'] == 'narration/narration.srt'
 
 
 def test_narration_accepts_a_long_selection_and_a_deleted_segment(tmp_path, monkeypatch):
@@ -813,6 +866,58 @@ def test_voice_change_keeps_the_script_and_rerender_reuses_one_draft(tmp_path, m
     assert [item['id'] for item in narration] == [first]
     assert narration[0]['revision'] == 2
     assert any(item['id'] == 'manual-cut' and item['origin'] == 'manual' for item in drafts)
+
+
+def test_tts_retries_a_dropped_connection_before_failing():
+    from backend.services.studio.tts import _call_with_retries
+    calls = {'n': 0}
+
+    def flaky():
+        calls['n'] += 1
+        if calls['n'] < 3:
+            raise ConnectionError('closed')
+
+    _call_with_retries(flaky)
+    assert calls['n'] == 3
+
+    def always():
+        raise ConnectionError('closed')
+
+    with pytest.raises(UserFacingError, match='配音服务暂时连不上'):
+        _call_with_retries(always)
+
+
+def test_preview_failure_keeps_an_intact_plan(monkeypatch):
+    from backend.services.studio import narration as narration_mod
+    from backend.services.studio.narration import NarrationPlan, NarrationSegment
+    plan = NarrationPlan(
+        status='synthesizing',
+        script='她把故事讲完了。',
+        voice='zh-CN-XiaoxiaoNeural',
+        speed=1.2,
+        video_rel='narration/rough.mp4',
+        draft_id='draft-1',
+        segments=[NarrationSegment(
+            id='n1', beat_id='b0', audio_mode='narration', text='她把故事讲完了。', start=0, end=4,
+        )],
+    )
+    saved: dict = {}
+    monkeypatch.setattr(narration_mod, '_scrub_loaded', lambda _pid, item: item)
+    monkeypatch.setattr(narration_mod, '_load_plan', lambda _pid: plan)
+    monkeypatch.setattr(narration_mod, '_safe_plan', lambda _pid: plan)
+    def explode(*_args, **_kwargs):
+        raise UserFacingError('配音服务暂时连不上，请检查网络后重试')
+
+    monkeypatch.setattr(narration_mod, '_synthesize_plan', explode)
+    monkeypatch.setattr(narration_mod, '_save', lambda _pid, item, **_kwargs: saved.setdefault('plan', item))
+    narration_mod.run_synthesize_job('p', 'run')
+    kept = saved['plan']
+    assert kept.status == 'rendered'
+    assert kept.video_rel == 'narration/rough.mp4'
+    assert kept.draft_id == 'draft-1'
+    assert kept.voice == 'zh-CN-XiaoxiaoNeural'
+    assert kept.segments[0].text == '她把故事讲完了。'
+    assert '配音服务暂时连不上' in kept.error
 
 
 def _until(sentence: str, count: int) -> str:

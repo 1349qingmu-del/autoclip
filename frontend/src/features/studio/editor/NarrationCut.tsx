@@ -89,6 +89,8 @@ export default function NarrationCut({
 
   useEffect(() => {
     if (!plan || BUSY.includes(plan.status)) return
+    if (plan.voice) setVoice(plan.voice)
+    if (typeof plan.speed === 'number' && plan.speed > 0) setSpeed(plan.speed)
     setBlurOn(plan.blur_subtitles !== false)
     setBlurCustom(!!plan.blur_custom)
     const top = plan.blur_custom && typeof plan.blur_top === 'number'
@@ -135,13 +137,15 @@ export default function NarrationCut({
     }
   }
 
-  const save = async (segments = edits) => {
+  const save = async (segments = edits, choice?: { voice?: string; speed?: number }) => {
     const next = await studioApi.saveNarration(projectId, {
       segments: segments.map(segment => ({
         id: segment.id,
         text: segment.text,
         audio_mode: shownMode(segment.audio_mode),
       })),
+      voice: choice?.voice ?? voice,
+      speed: choice?.speed ?? speed,
       blur_subtitles: blurOn,
       blur_custom: blurCustom,
       blur_top: blurCustom ? blurTop : null,
@@ -178,6 +182,13 @@ export default function NarrationCut({
     } finally {
       setBusy('')
     }
+  }
+
+  const persistChoice = (nextVoice: string, nextSpeed: number) => {
+    setVoice(nextVoice)
+    setSpeed(nextSpeed)
+    if (!plan || !edits.length || BUSY.includes(plan.status)) return
+    void save(edits, { voice: nextVoice, speed: nextSpeed }).catch(err => setError(errorText(err)))
   }
 
   const remove = (index: number) => {
@@ -250,14 +261,14 @@ export default function NarrationCut({
       </div>
       <label className="studio-field">
         {t('studio.narration.voice')}
-        <select value={voice} onChange={event => setVoice(event.target.value)}>
+        <select value={voice} onChange={event => persistChoice(event.target.value, speed)}>
           {VOICES.map(([id, key]) => <option key={id} value={id}>{t(key)}</option>)}
         </select>
       </label>
       <label className="studio-field">
         {t('studio.narration.speed')}
         <span className="studio-story-duration">
-          <input type="number" min={0.8} max={1.3} step={0.05} value={speed} onChange={event => setSpeed(Number(event.target.value) || 1)} />
+          <input type="number" min={0.8} max={1.3} step={0.05} value={speed} onChange={event => persistChoice(voice, Number(event.target.value) || 1)} />
         </span>
       </label>
       <div className="studio-actions">
@@ -272,6 +283,7 @@ export default function NarrationCut({
         </div>
       )}
       {plan?.status === 'failed' && plan.error && <div className="ac-empty"><b>{t('studio.narration.failed')}</b>{plan.error}</div>}
+      {!!plan?.error && plan.status !== 'failed' && <p className="studio-error" role="alert">{plan.error}</p>}
       {!!plan?.quality_warning && !!plan.message && plan.status !== 'failed' && (
         <p className="studio-muted" role="status">{plan.message}</p>
       )}

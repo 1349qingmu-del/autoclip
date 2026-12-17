@@ -198,7 +198,7 @@ signal); every HTTP answer (even a 500) is seen. */
   narration: (pid: string): Promise<NarrationPlan> => api.get(`/studio/${pid}/narration`),
   startNarration: (pid: string, body: { style: NarrationStyle; style_prompt?: string; target_duration: number; order: RoughCutOrder; beat_ids?: string[]; voice: string; speed: number; blur_subtitles?: boolean; blur_custom?: boolean; blur_top?: number | null; blur_height?: number | null }): Promise<NarrationPlan> =>
     api.post(`/studio/${pid}/narration`, body),
-  saveNarration: (pid: string, body: { segments: { id: string; text: string; audio_mode: NarrationAudioMode }[]; blur_subtitles?: boolean; blur_custom?: boolean; blur_top?: number | null; blur_height?: number | null }): Promise<NarrationPlan> =>
+  saveNarration: (pid: string, body: { segments: { id: string; text: string; audio_mode: NarrationAudioMode }[]; blur_subtitles?: boolean; blur_custom?: boolean; blur_top?: number | null; blur_height?: number | null; voice?: string; speed?: number }): Promise<NarrationPlan> =>
     api.put(`/studio/${pid}/narration`, body),
   synthesizeNarration: (pid: string, body: { voice?: string; speed?: number } = {}): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/synthesize`, body),
   renderNarration: (pid: string, body: { voice?: string; speed?: number } = {}): Promise<NarrationPlan> => api.post(`/studio/${pid}/narration/render`, body, { timeout: 30000 }),

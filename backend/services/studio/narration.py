@@ -83,6 +83,8 @@ class NarrationUpdate(BaseModel):
     blur_custom: bool | None = None
     blur_top: float | None = Field(default=None, ge=0, le=0.95)
     blur_height: float | None = Field(default=None, ge=0.06, le=0.4)
+    voice: str | None = None
+    speed: float | None = Field(default=None, ge=0.8, le=1.3)
 
 
 class NarrationVoiceChoice(BaseModel):
@@ -207,6 +209,54 @@ def beats_for_narration(story: StoryMap, order: str, beat_ids: list[str] | None,
         climax = max(chosen, key=lambda beat: (beat.role == 'climax', beat.importance, -beat.start))
         chosen = [climax, *[beat for beat in chosen if beat.id != climax.id]]
     return chosen
+
+
+def _rows_for_chosen_beats(rows, beats: list[StoryBeat]) -> list[tuple[object, float]]:
+    """Rows in narrative order. Each row is capped at its beat, so the next beat cannot pull footage across a gap."""
+    used: set[int] = set()
+    picked: list[tuple[object, float]] = []
+    for beat in beats:
+        for index, row in enumerate(rows):
+            if index in used or index < beat.start_row or index > beat.end_row:
+                continue
+            used.add(index)
+            picked.append((row, max(float(beat.end), float(row.end))))
+    return picked
+
+
+def _beat_windows(rows, beats: list[StoryBeat]) -> list[tuple[float, float]]:
+    windows: list[tuple[float, float]] = []
+    for beat in beats:
+        covered = [row for index, row in enumerate(rows) if beat.start_row <= index <= beat.end_row]
+        if not covered:
+            continue
+        lo = min(float(beat.start), *(float(row.start) for row in covered))
+        hi = max(float(beat.end), *(float(row.end) for row in covered))
+        windows.append((lo, hi))
+    return windows
+
+
+def _clamp_segments_to_windows(plan: NarrationPlan, windows: list[tuple[float, float]]) -> NarrationPlan:
+    """Keep every line on the beat it was written for, including after the timeline fit."""
+    if not windows or not plan.segments:
+        return plan
+    segments = []
+    for segment in plan.segments:
+        window = next((item for item in windows if item[0] - 0.05 <= segment.start <= item[1] + 0.05), None)
+        if window is None:
+            window = min(windows, key=lambda item: abs(item[0] - segment.start))
+        lo, hi = window
+        start = min(max(float(segment.start), lo), max(lo, hi - 0.1))
+        end = min(max(start + 0.1, float(segment.end)), hi)
+        play_start = min(max(float(segment.play_start or start), lo), max(lo, hi - 0.1))
+        play_end = min(max(play_start + 0.1, float(segment.play_end or end)), hi)
+        segments.append(segment.model_copy(update={
+            'start': round(start, 3),
+            'end': round(max(end, start + 0.1), 3),
+            'play_start': round(play_start, 3),
+            'play_end': round(max(play_end, play_start + 0.1), 3),
+        }))
+    return plan.model_copy(update={'segments': segments})
 
 
 def _spoken_clauses(text: str, limit: int = 90) -> list[str]:
@@ -762,7 +812,12 @@ def _band_match(sentence: str, rows, lo: int, hi: int) -> int:
     return best_index if best_score >= 0.12 else lo
 
 
-def _align_segments(script: str, rows, ranges: list[tuple[int, int]] | None = None) -> list[NarrationSegment]:
+def _align_segments(
+    script: str,
+    rows,
+    ranges: list[tuple[int, int]] | None = None,
+    ceilings: list[float] | None = None,
+) -> list[NarrationSegment]:
     """Place each sentence on the part of the story it tells, and keep moving forward."""
     sentences = _sentences(script)
     if not sentences or not rows:
@@ -795,10 +850,21 @@ def _align_segments(script: str, rows, ranges: list[tuple[int, int]] | None = No
         if index + 1 < count and ranges[index + 1][0] > start_row:
             next_start = float(rows[ranges[index + 1][0]].start)
         end = max(float(rows[end_row].end), start + 0.4)
-        room = next_start if next_start > start + 0.4 else source_end
+        forward = next_start > start + 0.4
+        room = next_start if forward else source_end
         end = min(max(end, start + need), room if room > start else source_end)
         if end < start + 0.4:
             end = min(source_end, start + max(need, 0.4))
+        if ceilings:
+            ceiling = float(ceilings[min(start_row, len(ceilings) - 1)])
+            # The next selected beat can sit earlier on the timeline, or much later.
+            # Stay inside this beat instead of filling the gap or running backwards.
+            if not forward:
+                end = min(max(float(rows[end_row].end), start + 0.4), ceiling)
+            else:
+                end = min(end, ceiling)
+            if end < start + 0.1:
+                end = min(ceiling, start + 0.4)
         quote = str(getattr(rows[start_row], 'text', '') or '')[:120]
         sentence = _finalize_spoken(sentence)
         if spoken_len(sentence) < 2:
@@ -2148,7 +2214,9 @@ def build_narration_plan(
 ) -> NarrationPlan:
     if story.status != 'completed' or not story.beats:
         raise UserFacingError('请先整理剧情地图，再生成解说粗剪')
-    beats_for_narration(story, order, beat_ids)
+    chosen = beats_for_narration(story, order, beat_ids)
+    if beat_ids is not None and not chosen:
+        raise UserFacingError('请至少选择一段情节')
     sample = ' '.join(str(entry.get('text') or '') for entry in (entries or [])[:80])
     simplified = wants_simplified_chinese(language, f'{sample} {story.logline}')
     from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
@@ -2157,9 +2225,22 @@ def build_narration_plan(
     doc = build_discourse_document(entries or [])
     if not doc.rows:
         raise UserFacingError('没有可用字幕，无法生成解说')
+    # No selection and chronological order keeps the whole subtitle track.
+    # A selection, or a cold open, uses those beats in that order as one recap.
+    if beat_ids is None and order == 'chronological':
+        footage = list(doc.rows)
+        ceilings = None
+        windows: list[tuple[float, float]] = []
+    else:
+        paired = _rows_for_chosen_beats(doc.rows, chosen)
+        if not paired:
+            raise UserFacingError('请至少选择一段情节')
+        footage = [row for row, _ceiling in paired]
+        ceilings = [ceiling for _row, ceiling in paired]
+        windows = _beat_windows(doc.rows, chosen)
     low, high = spoken_bounds(target_duration, speed)
-    block = _subtitle_block_for_prompt(doc.rows, narration_token_cap(high))
-    source_text = '\n'.join(row.text for row in doc.rows)
+    block = _subtitle_block_for_prompt(footage, narration_token_cap(high))
+    source_text = '\n'.join(row.text for row in footage)
     caller = llm or default_llm
     plan_source: Literal['llm', 'fallback'] = 'llm'
     notice = ''
@@ -2169,7 +2250,7 @@ def build_narration_plan(
         return to_simplified_zh(text) if simplified else text
 
     def problems_of(text: str) -> list[str]:
-        return _commentary_problems(text, source_text, low, high, doc.rows)
+        return _commentary_problems(text, source_text, low, high, footage)
 
     character_names = {
         person.name.strip()
@@ -2297,12 +2378,12 @@ def build_narration_plan(
             ranges = _parse_ranges(
                 _ask_llm(caller, _map_prompt(sentences, block), high=high),
                 len(sentences),
-                len(doc.rows),
+                len(footage),
             )
         except Exception as exc:  # noqa: BLE001 - alignment can fall back to even slices
             logger.info('narration line map skipped (%s)', type(exc).__name__)
             ranges = None
-        segments = _align_segments(script, doc.rows, ranges)
+        segments = _align_segments(script, footage, ranges, ceilings)
         if not segments:
             raise ValueError('narration could not be aligned')
     except Exception as exc:  # noqa: BLE001 - a failed model must not look like a finished recap
@@ -2311,10 +2392,12 @@ def build_narration_plan(
         quality_warning = False
         notice = '解说模型没有写成可用的口播。这不是成品解说，请再生成一次。'
         script = ''
+        anchor = footage[0]
         segments = [NarrationSegment(
             id='n1', beat_id='r0', audio_mode='narration', text='', quote='',
-            start=0, end=max(1.0, float(doc.rows[0].end)), start_row=0, end_row=0,
-            play_start=0, play_end=max(1.0, float(doc.rows[0].end)),
+            start=float(anchor.start), end=max(float(anchor.start) + 1.0, float(anchor.end)),
+            start_row=0, end_row=0,
+            play_start=float(anchor.start), play_end=max(float(anchor.start) + 1.0, float(anchor.end)),
         )]
     title = (story.logline or '解说粗剪').strip()[:200] or '解说粗剪'
     if simplified:
@@ -2335,7 +2418,9 @@ def build_narration_plan(
         quality_warning=quality_warning,
         segments=segments,
     )
-    return _with_preview_timeline(plan, float(doc.rows[-1].end))
+    source_end = max(float(row.end) for row in doc.rows)
+    fitted = _with_preview_timeline(plan, source_end)
+    return _clamp_segments_to_windows(fitted, windows)
 
 
 def _with_preview_timeline(plan: NarrationPlan, source_duration: float | None) -> NarrationPlan:
@@ -2666,8 +2751,8 @@ def get_narration(project_id: str) -> dict[str, Any]:
 _KEPT_WARNING = '这一次没有生成成功，已保留上一次的解说。'
 
 
-def _kept_plan(request: dict, script: str, segments: list, *, message: str) -> NarrationPlan | None:
-    restored = _restore_previous_narration(request, script, segments)
+def _kept_plan(request: dict, script: str, segments: list, *, message: str, previous: dict | None = None) -> NarrationPlan | None:
+    restored = _restore_previous_narration(request, script, segments, previous or {})
     if restored is None:
         return None
     restored.quality_warning = True
@@ -2675,13 +2760,16 @@ def _kept_plan(request: dict, script: str, segments: list, *, message: str) -> N
     return restored
 
 
-def _restore_previous_narration(request: dict, script: str, segments: list) -> NarrationPlan | None:
+def _restore_previous_narration(request: dict, script: str, segments: list, previous: dict | None = None) -> NarrationPlan | None:
     """The last usable narration, when this generation produced only analysis."""
     if not (script or '').strip() or not segments or _is_analysis_draft(script):
         return None
+    previous = previous or {}
+    video_rel = str(previous.get('_kept_video_rel') or '')
+    status = 'rendered' if video_rel else 'completed'
     try:
         plan = NarrationPlan.model_validate({
-            'status': 'completed',
+            'status': status,
             'script': script,
             'segments': segments,
             'quality_warning': True,
@@ -2690,8 +2778,11 @@ def _restore_previous_narration(request: dict, script: str, segments: list) -> N
             'style_prompt': request.get('style_prompt') or '',
             'target_duration': int(request.get('target_duration') or 90),
             'order': request.get('order') or 'chronological',
-            'voice': request.get('voice') or DEFAULT_VOICE,
-            'speed': float(request.get('speed') or 1),
+            'voice': previous.get('_kept_voice') or request.get('voice') or DEFAULT_VOICE,
+            'speed': float(previous.get('_kept_speed') or request.get('speed') or 1),
+            'video_rel': video_rel,
+            'srt_rel': str(previous.get('_kept_srt_rel') or ''),
+            'draft_id': str(previous.get('_kept_draft_id') or ''),
             'message': '这一次写成了提纲分析，不是口播，已保留上一次的解说。',
         })
     except ValidationError:
@@ -2705,6 +2796,7 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
     raw_narration = stored_state.get('narration') if isinstance(stored_state.get('narration'), dict) else {}
     kept_script = raw_narration.get('_kept_script') or ''
     kept_segments = raw_narration.get('_kept_segments') if isinstance(raw_narration.get('_kept_segments'), list) else []
+    kept_previous = raw_narration if isinstance(raw_narration, dict) else {}
     try:
         story = _story(project_id)
         entries = load_entries(project_id)
@@ -2724,7 +2816,11 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
             logger.info('narration plan retry after empty fallback')
             plan = build_narration_plan(story, entries, **kwargs)
         if plan.plan_source == 'fallback' or not (plan.script or '').strip():
-            restored = _kept_plan(request, kept_script, kept_segments, message='这一次写成了提纲分析，不是口播，已保留上一次的解说。')
+            restored = _kept_plan(
+                request, kept_script, kept_segments,
+                message='这一次写成了提纲分析，不是口播，已保留上一次的解说。',
+                previous=kept_previous,
+            )
             if restored is not None:
                 restored.run_id = run_id
                 restored.updated_at = store.now()
@@ -2755,7 +2851,7 @@ def run_narration_job(project_id: str, run_id: str, request: dict) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning('narration plan failed (%s)', type(exc).__name__)
         message = str(exc).strip() if isinstance(exc, UserFacingError) else '解说方案没有生成，请稍后重试'
-        restored = _kept_plan(request, kept_script, kept_segments, message=_KEPT_WARNING)
+        restored = _kept_plan(request, kept_script, kept_segments, message=_KEPT_WARNING, previous=kept_previous)
         if restored is not None:
             restored.run_id = run_id
             restored.updated_at = store.now()
@@ -2792,6 +2888,11 @@ def start_narration(project_id: str, request: NarrationRequest) -> dict[str, Any
         if previous_script.strip() and previous_segments and not _is_analysis_draft(previous_script):
             fresh['_kept_script'] = previous_script
             fresh['_kept_segments'] = previous_segments
+            fresh['_kept_video_rel'] = current.get('video_rel') or ''
+            fresh['_kept_srt_rel'] = current.get('srt_rel') or ''
+            fresh['_kept_draft_id'] = current.get('draft_id') or ''
+            fresh['_kept_voice'] = current.get('voice') or ''
+            fresh['_kept_speed'] = current.get('speed') or 1
         data['narration'] = {**fresh, 'instance': store.INSTANCE, 'updated_at': store.now()}
         return data['narration']
 
@@ -2839,9 +2940,13 @@ def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
         )
     )
     blur = _blur_changes(plan, body)
+    voice_choice = body.voice is not None or body.speed is not None
     if same_words:
+        if voice_choice:
+            plan = _apply_voice(plan, body.voice, body.speed)
         if blur:
             plan = plan.model_copy(update=blur)
+        if voice_choice or blur:
             _save(project_id, plan)
         return public_narration(plan.model_dump())
     ordered: list[NarrationSegment] = []
@@ -2866,6 +2971,8 @@ def update_narration(project_id: str, body: NarrationUpdate) -> dict[str, Any]:
         'quality_warning': False,
         **blur,
     })
+    if voice_choice:
+        plan = _apply_voice(plan, body.voice, body.speed)
     plan = _with_preview_timeline(plan, _source_duration(project_id) or None)
     _save(project_id, plan)
     _clear_audio(project_id)
@@ -2923,6 +3030,20 @@ def run_synthesize_job(project_id: str, run_id: str) -> None:
         logger.warning('narration synthesize failed (%s)', type(exc).__name__)
         message = str(exc).strip() if isinstance(exc, UserFacingError) else '配音没有合成，请稍后重试'
         current = _safe_plan(project_id)
+        intact = any(segment.text.strip() for segment in current.segments)
+        if intact and current.status != 'failed':
+            if current.status in ('synthesizing', 'rendering'):
+                if current.video_rel:
+                    current.status = 'rendered'
+                elif any(segment.audio_rel for segment in current.segments):
+                    current.status = 'ready'
+                else:
+                    current.status = 'completed'
+            current.error = message[:300]
+            current.message = message[:300]
+            current.run_id = run_id
+            _save(project_id, current, run_id=run_id)
+            return
         current.status = 'failed'
         current.error = message[:300]
         current.message = message[:300]
@@ -2951,7 +3072,7 @@ def start_synthesize(project_id: str, choice: NarrationVoiceChoice | None = None
     plan.run_id = run_id
     plan.progress = 1
     plan.message = '正在合成配音'
-    plan.video_rel = ''
+    plan.error = ''
     _save(project_id, plan)
     jobs.executor.submit(run_synthesize_job, project_id, run_id)
     return public_narration({**plan.model_dump(), 'instance': store.INSTANCE})
