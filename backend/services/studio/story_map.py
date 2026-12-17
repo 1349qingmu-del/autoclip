@@ -209,42 +209,55 @@ def _compact(text: str) -> str:
     return re.sub(r'\s+', '', text or '')
 
 
-def _is_raw_fragment(summary: str, lines: list[str]) -> bool:
-    """A 3–6 character copy of one subtitle, not a sentence an editor can read."""
-    text = _compact(summary)
-    if not text or len(text) <= 3:
-        return True
-    # A short subtitle copied verbatim, including a 7-character cue like 终于笑笑148.
-    if len(text) <= 8 and any(_compact(line) == text for line in lines):
-        return True
+_FAILED_SUMMARY = '本段未能生成摘要'
+
+
+def _clauses(text: str) -> list[str]:
+    return [part.strip() for part in re.split(r'[。！？!?\n]+', text or '') if part.strip()]
+
+
+def _clause_is_cue(clause: str, cues: list[str]) -> bool:
+    compact = _compact(clause)
+    if len(compact) < 2:
+        return False
+    for cue in cues:
+        if not cue:
+            continue
+        if compact == cue:
+            return True
+        shorter = min(len(compact), len(cue))
+        longer = max(len(compact), len(cue))
+        if shorter >= 4 and shorter / longer >= 0.8 and (compact in cue or cue in compact):
+            return True
     return False
 
 
-def _readable_excerpt(lines: list[str], *, limit: int = 80) -> str:
-    """Join several cues into one readable note. Never return a 4-character scrap."""
-    parts = [str(line or '').strip() for line in lines if str(line or '').strip()]
-    chosen: list[str] = []
-    total = 0
-    for part in parts:
-        if len(_compact(part)) <= 1:
-            continue
-        chosen.append(part)
-        total += len(_compact(part))
-        if total >= 16 and len(chosen) >= 2:
-            break
-        if len(chosen) >= 3 or total >= 36:
-            break
-    text = '。'.join(chosen).strip('。')
-    if len(_compact(text)) < 8:
-        text = '。'.join(parts[:4]).strip('。')
-    if len(_compact(text)) < 8:
-        text = (text + '。这一段要连着前后对白看').strip('。')
-    return text[:limit]
+def _is_fragment_summary(summary: str, lines: list[str]) -> bool:
+    """Joined subtitle cues, or a short verbatim copy. A written sentence stays."""
+    text = (summary or '').strip()
+    if not text or text == _FAILED_SUMMARY:
+        return text != _FAILED_SUMMARY
+    if looks_like_plot_label(text):
+        return True
+    compact = _compact(text)
+    if len(compact) <= 3:
+        return True
+    cues = [_compact(line) for line in lines if _compact(line)]
+    clauses = _clauses(text)
+    if not clauses:
+        return True
+    copied = sum(1 for clause in clauses if _clause_is_cue(clause, cues))
+    if copied == 0:
+        return False
+    if len(clauses) == 1:
+        return True
+    return copied / len(clauses) >= 0.5
 
 
 def _simplify_text(text: str) -> str:
     from backend.pipeline.editorial_v2.discourse_rules import to_simplified_zh
-    return to_simplified_zh(text or '')
+    # OpenCC's character table leaves 著. In these lines it is the aspect particle 着.
+    return to_simplified_zh(text or '').replace('著', '着')
 
 
 def _simplify_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -324,11 +337,6 @@ def _ground_window(doc, first: int, last: int, raw_beats: Any, *, simplified: bo
         summary = _clip(raw.get('summary') or key_quote or start_quote, 240)
         if not summary:
             continue
-        window_lines = [doc.rows[index].text for index in range(first, last + 1)]
-        spoken_lines = [doc.rows[index].text.strip() for index in range(start_row, end_row + 1) if doc.rows[index].text.strip()]
-        if looks_like_plot_label(summary) or _is_raw_fragment(summary, window_lines):
-            wider = _context_lines(doc, start_row, end_row, first, last)
-            summary = _readable_excerpt(wider or spoken_lines, limit=240) or summary
         grounded.append({
             'role': role,
             'summary': summary,
@@ -343,22 +351,6 @@ def _ground_window(doc, first: int, last: int, raw_beats: Any, *, simplified: bo
             'caused_by': [],
         })
     return grounded
-
-
-def _context_lines(doc, start_row: int, end_row: int, first: int, last: int) -> list[str]:
-    lo, hi = start_row, end_row
-
-    def lines() -> list[str]:
-        return [doc.rows[index].text.strip() for index in range(lo, hi + 1) if doc.rows[index].text.strip()]
-
-    while sum(len(_compact(line)) for line in lines()) < 16 and (lo > first or hi < last):
-        if lo > first:
-            lo -= 1
-        if hi < last and sum(len(_compact(line)) for line in lines()) < 16:
-            hi += 1
-        if lo == first and hi == last:
-            break
-    return lines()
 
 
 def _dedupe(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -438,31 +430,22 @@ def _fallback_beats(doc) -> list[dict[str, Any]]:
         end = float(doc.rows[end_row].end)
         if end - start < 0.8:
             end = start + 0.8
-        text = ' '.join(getattr(turn, 'text', '') for turn in chunk).strip()
-        pieces = [part.strip() for part in re.split(r'[。！？!?\s]+', text) if part.strip()]
-        summary = _readable_excerpt(pieces or [text], limit=80) if _is_raw_fragment(text[:12], pieces) or len(_compact(text)) <= 6 else (text[:80] or f'段落 {index + 1}')
-        pos = index / max(total - 1, 1)
+        summary = _FAILED_SUMMARY
         if index == 0:
             role = 'setup'
         elif index == total - 1:
             role = 'resolution'
-        elif pos >= 0.55 and len(text) == max(len(getattr(turn, 'text', '')) for turn in chunk):
-            role = 'climax'
         else:
-            role = 'rising'
-        duration = end - start
-        importance = max(0.2, min(0.9, duration / 40))
-        if role == 'climax':
-            importance = min(1.0, importance + 0.15)
+            role = 'aside'
         beats.append({
             'role': role,
-            'summary': summary[:240],
-            'key_quote': text[:120],
+            'summary': summary,
+            'key_quote': '',
             'start': round(start, 3),
             'end': round(end, 3),
             'start_row': start_row,
             'end_row': end_row,
-            'importance': round(importance, 3),
+            'importance': 0.15,
             'highlights': [],
             'cause_of': [],
             'caused_by': [],
@@ -525,7 +508,16 @@ def _characters_from(raw: Any, doc) -> list[dict[str, str]]:
     return [{'name': name[:40], 'description': ''} for name in seen[:8]]
 
 
-def _beat_from_rows(doc, start_row: int, end_row: int, *, role: str, importance: float) -> dict[str, Any] | None:
+def _mark_failed(beat: dict[str, Any]) -> dict[str, Any]:
+    failed = dict(beat)
+    failed['summary'] = _FAILED_SUMMARY
+    failed['highlights'] = []
+    failed['importance'] = min(float(beat.get('importance') or 0.15), 0.15)
+    failed['key_quote'] = ''
+    return failed
+
+
+def _placeholder_beat(doc, start_row: int, end_row: int, *, role: str) -> dict[str, Any] | None:
     start_row = max(0, start_row)
     end_row = min(len(doc.rows) - 1, end_row)
     if end_row < start_row:
@@ -533,49 +525,142 @@ def _beat_from_rows(doc, start_row: int, end_row: int, *, role: str, importance:
     start = float(doc.rows[start_row].start)
     end = float(doc.rows[end_row].end)
     if end - start < 0.8:
-        return None
-    spoken_lines = [doc.rows[index].text.strip() for index in range(start_row, end_row + 1) if doc.rows[index].text.strip()]
-    event = _readable_excerpt(spoken_lines, limit=240)
-    if not event:
-        return None
-    quote = doc.rows[start_row].text.strip()[:120] or event[:120]
+        end = start + 0.8
     return {
         'role': role,
-        'summary': event[:240],
-        'key_quote': quote,
+        'summary': _FAILED_SUMMARY,
+        'key_quote': '',
         'start': round(start, 3),
         'end': round(end, 3),
         'start_row': int(start_row),
         'end_row': int(end_row),
-        'importance': importance,
+        'importance': 0.15,
         'highlights': [],
         'cause_of': [],
         'caused_by': [],
     }
 
 
-def _cover_gaps(doc, beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep the opening and any long stretch the model skipped. Narrow highlight picks drop the setup."""
-    if not doc.rows or not beats:
-        return beats
-    ordered = sorted(beats, key=lambda beat: (beat['start_row'], beat['end_row']))
-    added: list[dict[str, Any]] = []
-    cursor = 0
+def _summary_ok(summary: str, lines: list[str]) -> bool:
+    return bool(summary) and summary != _FAILED_SUMMARY and not _is_fragment_summary(summary, lines)
+
+
+def _repair_prompt(doc, first: int, last: int, *, simplified: bool) -> str:
+    rows = format_discourse_rows(doc, first, last + 1)
+    script = '用简体中文。\n' if simplified else ''
+    return (
+        '请重写这一段的剧情。只写这一时间范围内发生的事。\n'
+        'summary 说明谁做了什么、发生了什么变化或冲突，至少十个字。\n'
+        '不要把字幕原句用句号串起来，不要只抄短对白。\n'
+        'start_quote 和 end_quote 必须从字幕里逐字抄写。\n'
+        'role 只能是 hook, setup, rising, turn, climax, falling, resolution, aside 之一。\n'
+        f'{script}'
+        '只返回 JSON：{"beats":[{"summary":"...","key_quote":"...","start_quote":"...","end_quote":"...","role":"rising","importance":0.5,"highlights":["反转"]}]}\n\n'
+        f'字幕：\n{rows}'
+    )
+
+
+def _ask_range(doc, first: int, last: int, caller: Llm, simplified: bool, *, depth: int = 0) -> list[dict[str, Any]]:
+    if last < first:
+        return []
+    span = float(doc.rows[min(last, len(doc.rows) - 1)].end) - float(doc.rows[first].start)
+    if depth < 1 and (last - first > 80 or span > 180):
+        mid = (first + last) // 2
+        if first < mid < last:
+            return (
+                _ask_range(doc, first, mid, caller, simplified, depth=depth + 1)
+                + _ask_range(doc, mid + 1, last, caller, simplified, depth=depth + 1)
+            )
+    try:
+        parsed = _call_json(caller, _repair_prompt(doc, first, last, simplified=simplified), required='beats')
+    except Exception as exc:  # noqa: BLE001
+        logger.info('story map range retry skipped (%s)', type(exc).__name__)
+        return []
+    lines = [doc.rows[index].text for index in range(first, last + 1)]
+    kept = []
+    for beat in _ground_window(doc, first, last, parsed.get('beats'), simplified=simplified):
+        if _summary_ok(beat['summary'], lines):
+            kept.append(beat)
+    return kept
+
+
+def _resolve_overlaps(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep beats in time order and trim a later beat that starts before the previous one ends."""
+    ordered = sorted(beats, key=lambda beat: (float(beat['start']), float(beat['end'])))
+    kept: list[dict[str, Any]] = []
     for beat in ordered:
-        gap = beat['start_row'] - cursor
-        # The opening is easy to skip when a model only keeps highlights. Later holes must be longer.
-        if gap >= (3 if cursor == 0 else 8):
-            role = 'setup' if cursor == 0 else 'rising'
-            weight = 0.62 if cursor == 0 else 0.4
-            filler = _beat_from_rows(doc, cursor, beat['start_row'] - 1, role=role, importance=weight)
-            if filler is not None:
-                added.append(filler)
+        current = dict(beat)
+        if not kept:
+            kept.append(current)
+            continue
+        previous = kept[-1]
+        if current['start'] >= previous['end'] - 0.05:
+            kept.append(current)
+            continue
+        previous_failed = previous['summary'] == _FAILED_SUMMARY
+        current_failed = current['summary'] == _FAILED_SUMMARY
+        if previous_failed and not current_failed:
+            if current['start'] - previous['start'] >= 0.8:
+                previous['end'] = round(float(current['start']), 3)
+                kept.append(current)
+            else:
+                kept[-1] = current
+            continue
+        if current_failed and not previous_failed:
+            continue
+        if current['end'] - previous['end'] >= 0.8:
+            current['start'] = round(float(previous['end']), 3)
+            if current['end'] - current['start'] >= 0.8:
+                kept.append(current)
+            continue
+        if current['importance'] > previous['importance'] and current['end'] - current['start'] >= 0.8:
+            if current['start'] - previous['start'] >= 0.8:
+                previous['end'] = round(float(current['start']), 3)
+                kept.append(current)
+            else:
+                kept[-1] = current
+    return kept
+
+
+def _fill_missing(doc, beats: list[dict[str, Any]], caller: Llm, simplified: bool) -> list[dict[str, Any]]:
+    """Re-ask for a hole or a fragment. Never paste the subtitles into the summary."""
+    lines = [row.text for row in doc.rows]
+    repaired: list[dict[str, Any]] = []
+    for beat in beats:
+        if _summary_ok(beat['summary'], lines):
+            repaired.append(beat)
+            continue
+        fresh = _ask_range(doc, int(beat['start_row']), int(beat['end_row']), caller, simplified)
+        if fresh:
+            repaired.extend(fresh)
+        else:
+            repaired.append(_mark_failed(beat))
+    repaired = _resolve_overlaps(repaired)
+    ordered = sorted(repaired, key=lambda beat: (int(beat['start_row']), int(beat['end_row'])))
+    cursor = 0
+    covered: list[dict[str, Any]] = []
+    for beat in ordered:
+        gap_rows = int(beat['start_row']) - cursor
+        if gap_rows >= 4 and cursor < len(doc.rows):
+            gap_end = int(beat['start_row']) - 1
+            fresh = _ask_range(doc, cursor, gap_end, caller, simplified)
+            if fresh:
+                covered.extend(fresh)
+            else:
+                placeholder = _placeholder_beat(doc, cursor, gap_end, role='setup' if cursor == 0 else 'rising')
+                if placeholder is not None:
+                    covered.append(placeholder)
+        covered.append(beat)
         cursor = max(cursor, int(beat['end_row']) + 1)
-    if len(doc.rows) - cursor >= 8:
-        filler = _beat_from_rows(doc, cursor, len(doc.rows) - 1, role='resolution', importance=0.4)
-        if filler is not None:
-            added.append(filler)
-    return ordered + added
+    if len(doc.rows) - cursor >= 4:
+        fresh = _ask_range(doc, cursor, len(doc.rows) - 1, caller, simplified)
+        if fresh:
+            covered.extend(fresh)
+        else:
+            placeholder = _placeholder_beat(doc, cursor, len(doc.rows) - 1, role='resolution')
+            if placeholder is not None:
+                covered.append(placeholder)
+    return _resolve_overlaps(covered)
 
 
 def _window_prompt(doc, first: int, last: int, *, simplified: bool = False) -> str:
@@ -699,6 +784,65 @@ def _finish_story_text(logline: str, conflict: str, characters: list[dict[str, s
     return logline, conflict, characters, beats
 
 
+def _real_beats(beats: list[dict[str, Any]], row_lines: list[str]) -> list[dict[str, Any]]:
+    return [
+        beat for beat in beats
+        if _summary_ok(beat['summary'], row_lines)
+    ]
+
+
+def _compose_logline(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
+    real = _real_beats(beats, row_lines)
+    if not real:
+        return ''
+    parts = [real[0]['summary'].strip('。')]
+    middle = next((
+        beat['summary'].strip('。') for beat in real
+        if beat['role'] in ('turn', 'climax') and beat['summary'].strip('。') not in parts
+    ), '')
+    if middle:
+        parts.append(middle)
+    last = real[-1]['summary'].strip('。')
+    if last not in parts:
+        parts.append(last)
+    return '。'.join(parts[:3])[:300]
+
+
+def _compose_conflict(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
+    real = _real_beats(beats, row_lines)
+    if not real:
+        return ''
+    lead = max(real, key=lambda beat: (beat['importance'], beat['start']))
+    return _clip(lead['summary'], 200)
+
+
+_NAME_STOP = frozenset({
+    '这个', '那个', '我们', '他们', '她们', '自己', '什么', '没有', '不是', '一个',
+    '之后', '然后', '因为', '所以', '大家', '开始', '最后', '这里', '那里', '已经',
+    '可以', '还是', '只是', '于是', '但是', '如果', '虽然', '决定', '离开', '真相',
+})
+
+
+def _characters_from_beats(beats: list[dict[str, Any]]) -> list[dict[str, str]]:
+    counts: dict[str, int] = {}
+    for beat in beats:
+        if beat.get('summary') == _FAILED_SUMMARY:
+            continue
+        for token in re.findall(r'[\u4e00-\u9fff]{2,3}', str(beat.get('summary') or '')):
+            if token in _NAME_STOP:
+                continue
+            counts[token] = counts.get(token, 0) + 1
+    ranked = [name for name, count in sorted(counts.items(), key=lambda item: (-item[1], -len(item[0]))) if count >= 2]
+    chosen: list[str] = []
+    for name in ranked:
+        if any(name in other or other in name for other in chosen):
+            continue
+        chosen.append(name)
+        if len(chosen) >= 6:
+            break
+    return [{'name': name[:40], 'description': '在这几段里反复出现'} for name in chosen]
+
+
 def build_story_map(
     entries: list[dict[str, Any]],
     *,
@@ -732,7 +876,7 @@ def build_story_map(
         saw_model = True
         collected.extend(_ground_window(doc, first, last, parsed.get('beats'), simplified=simplified))
     if collected:
-        collected = _cover_gaps(doc, collected)
+        collected = _fill_missing(doc, collected, caller, simplified)
     source: Literal['llm', 'transcript'] = 'llm'
     if not collected:
         collected = _fallback_beats(doc)
@@ -754,16 +898,18 @@ def build_story_map(
         _apply_links(collected, synth.get('links'))
     else:
         characters = _characters_from([], doc)
-    if not core_conflict and collected:
-        lead = max(collected, key=lambda beat: (beat['importance'], beat['start']))
-        core_conflict = _clip(lead.get('summary'), 200)
+    if not characters:
+        characters = _characters_from_beats(collected)
+    row_lines = [row.text for row in doc.rows]
     logline, core_conflict, characters, collected = _finish_story_text(logline, core_conflict, characters, collected)
-    if not logline and collected:
-        if len(collected) == 1:
-            logline = collected[0]['summary'][:300]
-        else:
-            logline = f"{collected[0]['summary']} {collected[-1]['summary']}"[:300]
-    ranked = sorted(collected, key=lambda beat: (-beat['importance'], beat['start']))
+    if not _summary_ok(logline, row_lines):
+        logline = _compose_logline(collected, row_lines) or '整段对白没有整理成剧情摘要。'
+    if not _summary_ok(core_conflict, row_lines):
+        core_conflict = _compose_conflict(collected, row_lines)
+    ranked = [
+        beat for beat in sorted(collected, key=lambda beat: (-beat['importance'], beat['start']))
+        if _summary_ok(beat['summary'], row_lines)
+    ]
     payload = {
         'version': 1,
         'status': 'completed',

@@ -19,15 +19,44 @@ _CTX_MARGIN = 2048
 _CTX_STEP = 4096
 _QWEN3_CTX_CAP = 40960
 _DEFAULT_CTX_CAP = 32768
-_TRUNCATION_SLACK = 512
+_TRUNCATION_SLACK = 256
+# Filled from prompt_eval_count when a prompt clearly fit, so later estimates
+# follow this server's tokenizer instead of the 0.875 tokens/char guess.
+_observed_tokens = 0
+_observed_chars = 0
+
+
+def note_prompt_eval(chars: int, evaluated: int, num_ctx: int) -> None:
+    """Remember a tokenizer ratio when the counted prompt sat well inside the window."""
+    global _observed_tokens, _observed_chars
+    if chars < 400 or not isinstance(evaluated, int) or evaluated <= 0 or num_ctx <= 0:
+        return
+    if evaluated + _TRUNCATION_SLACK >= num_ctx:
+        return
+    _observed_tokens += evaluated
+    _observed_chars += chars
 
 
 def estimate_prompt_tokens(text: str) -> int:
-    """Token estimate for a qwen-style tokenizer. Slightly high, so the window is not short."""
+    """Token estimate. Uses the observed ratio once a real prompt_eval_count has been seen."""
     chars = len(text or '')
     if chars <= 0:
         return 1
+    if _observed_chars >= 400:
+        return max(1, int(chars * _observed_tokens / _observed_chars * 1.08) + 8)
     return max(1, (chars * _CHARS_PER_TOKEN_DEN) // _CHARS_PER_TOKEN_NUM + 32)
+
+
+def prompt_was_truncated(evaluated: int | None, num_ctx: int) -> bool:
+    """True only when the counted prompt fills the context that was actually requested.
+
+    A count well below num_ctx means the whole prompt was seen. The character
+    estimate is often higher than qwen's real tokenizer, and must not discard
+    that reply.
+    """
+    if not isinstance(evaluated, int) or num_ctx <= 0:
+        return False
+    return evaluated + _TRUNCATION_SLACK >= num_ctx
 
 
 def model_context_cap(model: str) -> int:
@@ -124,7 +153,7 @@ def ollama_chat_if_local(prompt: str, **kwargs) -> str | None:
         payload['think'] = False
     body = _post_chat(origin, payload)
     evaluated = body.get('prompt_eval_count')
-    truncated = isinstance(evaluated, int) and evaluated + _TRUNCATION_SLACK < tokens
+    truncated = prompt_was_truncated(evaluated if isinstance(evaluated, int) else None, num_ctx)
     logger.info(
         'ollama prompt_tokens=%s num_ctx=%s prompt_eval_count=%s truncated=%s',
         tokens, num_ctx, evaluated, truncated,
@@ -134,11 +163,14 @@ def ollama_chat_if_local(prompt: str, **kwargs) -> str | None:
         payload['options']['num_ctx'] = cap
         body = _post_chat(origin, payload)
         evaluated = body.get('prompt_eval_count')
-        truncated = isinstance(evaluated, int) and evaluated + _TRUNCATION_SLACK < tokens
+        num_ctx = cap
+        truncated = prompt_was_truncated(evaluated if isinstance(evaluated, int) else None, num_ctx)
         logger.info(
             'ollama prompt_tokens=%s num_ctx=%s prompt_eval_count=%s truncated=%s',
-            tokens, cap, evaluated, truncated,
+            tokens, num_ctx, evaluated, truncated,
         )
+    if isinstance(evaluated, int) and not truncated:
+        note_prompt_eval(len(prompt), evaluated, num_ctx)
     if truncated:
         return ''
     return _content_of(body)

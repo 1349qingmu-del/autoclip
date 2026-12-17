@@ -156,6 +156,24 @@ def test_story_map_keeps_the_opening_and_writes_simplified_events():
                 'logline': '揭示主角身份，並引發衝突。',
                 'characters': [{'name': '搖搖', 'description': '魂穿而來的少女'}, {'name': '姐姐', 'description': '反對選校'}],
             }, ensure_ascii=False)
+        if '请重写这一段' in prompt and ('死了' in prompt or '刚不是' in prompt or '剛不是' in prompt):
+            return json.dumps({'beats': [{
+                'summary': '她刚醒过来，发现自己刚才死了一次，魂穿到了乡下少女身上。',
+                'key_quote': '我刚不是死了吗',
+                'start_quote': '我刚不是死了吗',
+                'end_quote': '魂穿到了一个在乡下生活了十八年的少女身上',
+                'role': 'setup',
+                'importance': 0.66,
+            }]}, ensure_ascii=False)
+        if '请重写这一段' in prompt:
+            return json.dumps({'beats': [{
+                'summary': '她发现密码是自己设计的，两家并没有关系。',
+                'key_quote': '密码居然是她自己设计的',
+                'start_quote': '密码居然是她自己设计的',
+                'end_quote': '荣家和季家根本没有关系',
+                'role': 'climax',
+                'importance': 0.9,
+            }]}, ensure_ascii=False)
         if '密码居然' in prompt or '密碼居然' in prompt:
             return json.dumps({'beats': [{
                 'summary': '揭示核心密碼的設定，並暗示角色的特殊身份。',
@@ -205,6 +223,18 @@ def test_long_story_map_chunks_retries_json_and_drops_subtitle_fragments():
                 'core_conflict': '有人想用笑声把事情盖过去。',
                 'characters': [{'name': '人物', 'description': '一路把事情做完的人'}],
             }, ensure_ascii=False)
+        if '请重写这一段' in prompt:
+            match = re.search(r'(第\d+句对白，人物做了一件具体的事。?)', prompt)
+            quote = match.group(1) if match else '人物把这件事做完了'
+            return json.dumps({'beats': [{
+                'summary': '人物把这段里的事做完了，旁边的人开始起哄。',
+                'key_quote': '祭聖英是我兒子',
+                'start_quote': quote,
+                'end_quote': quote,
+                'role': 'rising',
+                'importance': 0.8,
+                'highlights': ['衝突'],
+            }]}, ensure_ascii=False)
         if calls['bad']:
             calls['bad'] = False
             return '这不是 JSON'
@@ -233,6 +263,84 @@ def test_long_story_map_chunks_retries_json_and_drops_subtitle_fragments():
     assert all(not re.fullmatch(r'终于笑笑\d*', beat.summary) for beat in story.beats)
     assert all(len(re.sub(r'\s+', '', beat.summary)) > 6 for beat in story.beats)
     assert story.beats == sorted(story.beats, key=lambda beat: beat.start)
+
+
+def test_gap_placeholder_fragment_logline_overlap_and_zhu():
+    from backend.services.studio.story_map import (
+        _FAILED_SUMMARY, _is_fragment_summary, _resolve_overlaps, _simplify_text,
+    )
+    assert _simplify_text('还活著吗') == '还活着吗'
+    assert _simplify_text('看著') == '看着'
+    assert _simplify_text('跟著') == '跟着'
+    cues = ['终于笑笑', '五年间为我们', '辜贺了八个世纪', '各位', '之后大家对节目组有什么意见', '尽管跟我提']
+    joined = '终于笑笑。五年间为我们。辜贺了八个世纪 各位。之后大家对节目组有什么意见。尽管跟我提'
+    assert _is_fragment_summary(joined, cues)
+    assert _is_fragment_summary('他是我的女儿。从此在农村长大。不懂规矩', [
+        '他是我的女儿', '从此在农村长大', '不懂规矩',
+    ])
+    assert _is_fragment_summary('她决定离开', ['她听完以后决定离开']) is False
+    cue_lines = ['终于笑笑', '五年间为我们', '辜贺了八个世纪', '各位', '之后大家对节目组有什么意见', '尽管跟我提']
+    lines = [(index * 3.0, index * 3.0 + 2.2, text) for index, text in enumerate(cue_lines)]
+    lines.append((18.0, 22.0, '最后她把信烧了，两个人再也不提这件事。'))
+    entries = [{'start': start, 'end': end, 'text': text} for start, end, text in lines]
+
+    def llm(prompt: str) -> str:
+        if '核心冲突' in prompt or '因果关系' in prompt:
+            return json.dumps({
+                'logline': joined,
+                'core_conflict': '终于笑笑。五年间为我们。',
+                'characters': [],
+            }, ensure_ascii=False)
+        if '请重写这一段' in prompt:
+            return '{"beats":[]}'
+        if '最后她把信烧了' in prompt:
+            return json.dumps({'beats': [{
+                'summary': '她把信烧了，两个人从此不再提起这件事。',
+                'key_quote': '最后她把信烧了',
+                'start_quote': '最后她把信烧了，两个人再也不提这件事',
+                'end_quote': '最后她把信烧了，两个人再也不提这件事',
+                'role': 'climax',
+                'importance': 0.92,
+                'highlights': ['反转'],
+            }]}, ensure_ascii=False)
+        return '{"beats":[]}'
+
+    story = build_story_map(entries, llm=llm, window=WindowSize(600, 20, 8000, 'test'), language='zh')
+    assert story.beats[0].summary == _FAILED_SUMMARY
+    assert story.beats[0].id not in story.highlights
+    assert '终于笑笑' not in story.logline
+    assert '终于笑笑' not in story.core_conflict
+    assert story.highlights
+    assert all(beat.summary != _FAILED_SUMMARY for beat in story.beats if beat.id in story.highlights)
+    overlapped = _resolve_overlaps([
+        {'start': 0, 'end': 10, 'summary': '甲把信交给了乙，事情因此变了。', 'importance': 0.4},
+        {'start': 8, 'end': 16, 'summary': '乙当众拆开了信，两人吵了起来。', 'importance': 0.8},
+    ])
+    assert overlapped[0]['end'] <= overlapped[1]['start'] + 0.05
+    assert overlapped[0]['start'] < overlapped[1]['start']
+
+
+def test_prompt_eval_below_context_is_not_discarded(monkeypatch):
+    import httpx
+    from backend.services.studio import ollama_chat
+    prompt = '字' * 4000
+    seen = {}
+
+    def post(url, json=None, **_kwargs):
+        seen['num_ctx'] = json['options']['num_ctx']
+        request = httpx.Request('POST', url)
+        return httpx.Response(
+            200,
+            json={'message': {'content': '她把整件事讲完了。'}, 'prompt_eval_count': 2379},
+            request=request,
+        )
+
+    monkeypatch.setattr(ollama_chat, 'active_ollama', lambda: ('http://127.0.0.1:11434', 'qwen3:8b'))
+    monkeypatch.setattr(httpx, 'post', post)
+    assert ollama_chat.prompt_was_truncated(2379, 8192) is False
+    assert ollama_chat.prompt_was_truncated(8000, 8192) is True
+    assert ollama_chat.ollama_chat_if_local(prompt, max_tokens=512) == '她把整件事讲完了。'
+    assert seen['num_ctx'] > 2379
 
 
 def test_empty_transcript_is_refused():
