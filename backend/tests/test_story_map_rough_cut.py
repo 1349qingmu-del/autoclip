@@ -92,6 +92,7 @@ def test_story_map_aligns_quotes_and_drops_hallucinated_timestamps():
     story = build_story_map(_entries(), llm=_llm, window=WindowSize(600, 20, 8000, 'test'))
     assert story.source == 'llm'
     assert '真相' in story.logline and '离开' in story.logline
+    assert story.logline.endswith('。')
     assert all(len(person.name) >= 2 for person in story.characters)
     assert story.beats[0].start_row == 0
     assert story.beats[-1].end_row == 5
@@ -255,7 +256,7 @@ def test_story_map_keeps_the_opening_and_writes_simplified_events():
     assert any('密码' in beat.summary or '设计' in beat.summary for beat in story.beats)
     spoken = ' '.join(beat.summary for beat in story.beats) + story.logline
     assert '為' not in spoken and '設計' not in spoken and '並' not in spoken
-    assert any(person.name == '摇摇' and person.description for person in story.characters)
+    assert all(person.name not in {'不知', '刚刚', '就知', '好好', '谢谢', '多多', '家大小姐'} for person in story.characters)
 
 
 def test_story_map_prompt_asks_for_events_and_simplified_chinese():
@@ -653,6 +654,45 @@ def test_bare_array_checks_match_by_position_and_keep_sentences():
     assert _once_only_fragment('阳意', '阳意问了一句')
     assert not _once_only_fragment('摇摇', '摇摇非要去')
     assert _people_mentioned('容日向姐姐说容日向姐姐还在。', '容日向姐姐说容日向姐姐还在。') == []
+    from backend.services.studio.story_map import _compose_conflict, _names_addressed
+    noisy = (
+        '不知道他说了一句。不知道她又说。刚刚说了两遍。刚刚又说。'
+        '好好说了一遍。好好又说。而荣小姐说了话。而荣小姐又问。'
+        '荣誉小姐说她知道。荣誉小姐问了一句。家大小姐说了。家大小姐又说。'
+        '个个说了。个个又说。谢谢说了。谢谢又说。'
+    )
+    found = _names_addressed(noisy)
+    assert '不知' not in found and '刚刚' not in found and '好好' not in found
+    assert '个个' not in found and '谢谢' not in found and '家大小姐' not in found
+    assert '而荣小姐' not in found
+    assert '荣小姐' in found and '荣誉小姐' in found
+    conflict = _compose_conflict(
+        [
+            {'summary': '回应说她才知道这件事，个人也问了一句。', 'start': 0, 'end': 10, 'importance': 0.4},
+            {'summary': '她决定离开，两个人因此争吵。', 'start': 20, 'end': 30, 'importance': 0.5},
+            {'summary': '她再次决定把话说完，争吵还没停。', 'start': 40, 'end': 50, 'importance': 0.5},
+        ],
+        ['回应说她才知道这件事', '她决定离开', '争吵还没停'],
+        ['不知', '好好', '而荣小姐'],
+    )
+    assert '不知' not in conflict and '好好' not in conflict and '而荣' not in conflict
+    assert '回应' not in conflict and '才知' not in conflict and '个人' not in conflict
+    assert conflict.endswith('。')
+    beats = []
+    for index in range(11):
+        beats.append({
+            'id': f'b{index + 1}',
+            'summary': '甲说了一句，乙回了一句，丙又说了一句。',
+            'importance': 0.4,
+            'start': index * 80,
+            'end': index * 80 + 70,
+            'role': 'rising',
+        })
+    from backend.services.studio.story_map import _pick_highlights
+    spread = [beat['id'] for beat in _pick_highlights(beats)]
+    assert spread[0] == 'b1' and spread[-1] == 'b11'
+    assert len(spread) == 6
+    assert all(abs(int(left[1:]) - int(right[1:])) > 1 for left, right in zip(spread, spread[1:]))
 
 
 def test_highlights_follow_turns_not_time_slices():

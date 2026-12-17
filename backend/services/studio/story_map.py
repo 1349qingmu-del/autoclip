@@ -770,6 +770,8 @@ _BAD_NAMES = frozenset({
     '一个', '这里', '那里', '开始', '最后', '还是', '只是', '于是', '虽然', '有人',
     '别人', '某人', '答案', '理科', '文科', '同时表', '表现出', '但又不', '何学',
     '应该', '应怕', '当然', '所当', '理所', '所当然', '李所当然',
+    '不知', '刚刚', '就知', '个个', '在在', '好好', '谢谢', '多多',
+    '回应', '个人', '才知', '子知', '知道', '觉得', '家大小姐', '大小姐',
 })
 _ROLE_IMPORTANCE = {
     'hook': 0.78, 'setup': 0.42, 'rising': 0.55, 'turn': 0.84,
@@ -841,7 +843,9 @@ _NAME_PARTICLE = frozenset('我你的说与怎么他她它')
 def _clean_person_name(token: str) -> str:
     """A 2–3 character name, or a short 小姐/先生 title. Phrases with 我/的/说 stay out."""
     name = (token or '').strip()
-    titled = re.fullmatch(r'[\u4e00-\u9fff]{1,2}(?:小姐|先生|姐姐|哥哥)', name)
+    while len(name) > 2 and name[0] in '而为和跟把被让向给':
+        name = name[1:]
+    titled = re.fullmatch(r'[\u4e00-\u9fff]{1,2}(?:小姐|先生|总)', name)
     plain = re.fullmatch(r'[\u4e00-\u9fff]{2,3}', name)
     if not titled and not plain:
         return ''
@@ -849,7 +853,11 @@ def _clean_person_name(token: str) -> str:
         return ''
     if _idiom_name(name) or _noise_name(name) or _bare_relation(name) or _family_label(name):
         return ''
-    if re.fullmatch(r'[大小这那一](?:小姐|先生|姐姐|哥哥)', name):
+    if name.startswith(('家', '大', '小', '不', '就', '才', '个')):
+        return ''
+    if re.fullmatch(r'[大小这那一](?:小姐|先生|总)', name):
+        return ''
+    if len(name) == 2 and name[0] == name[1] and name[0] in '好个在多谢刚知':
         return ''
     if name in _BAD_NAMES or name in _NAME_STOP:
         return ''
@@ -859,9 +867,10 @@ def _clean_person_name(token: str) -> str:
 def _names_addressed(text: str) -> list[str]:
     """Names used as a subject or a form of address. Unsure candidates are omitted."""
     counts: dict[str, int] = {}
+    # 道 in 知道 is not a speech verb. 而/为 before a title is not part of the name.
     patterns = (
-        r'(?:^|[，,。！？!?\s])([\u4e00-\u9fff]{1,2}(?:小姐|先生|姐姐|哥哥))',
-        r'(?:^|[，,。！？!?\s])([\u4e00-\u9fff]{2,3})(?:说|问|道|叫)',
+        r'(?:^|[，,。！？!?\s而为和跟把被让向给])([\u4e00-\u9fff]{1,2}(?:小姐|先生|总))',
+        r'(?:^|[，,。！？!?\s])([\u4e00-\u9fff]{2,3})(?:说|问|(?<!知)道|叫)',
     )
     for pattern in patterns:
         for token in re.findall(pattern, text or ''):
@@ -904,7 +913,7 @@ def _noise_name(name: str) -> bool:
 def _bare_relation(name: str) -> bool:
     return (name or '').strip() in {
         '姐姐', '妹妹', '哥哥', '弟弟', '父亲', '母亲', '爸爸', '妈妈',
-        '儿子', '女儿', '爷爷', '奶奶', '丈夫', '妻子', '前夫', '前妻',
+        '儿子', '女儿', '爷爷', '奶奶', '丈夫', '妻子', '前夫', '前妻', '叔叔', '阿姨',
     }
 
 
@@ -1062,7 +1071,8 @@ def _compose_logline(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
     if not real:
         return ''
     if len(real) == 1:
-        return _sentence(real[0]['summary'])[:300]
+        text = _sentence(real[0]['summary'])[:299]
+        return text + '。' if text and not text.endswith('。') else text
     middle_pool = real[1:-1]
     middle = ''
     if middle_pool:
@@ -1076,35 +1086,33 @@ def _compose_logline(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
     ending = _sentence(real[-1]['summary'])
     if ending and ending not in parts:
         parts.append(ending)
-    return '。'.join(parts[:3])[:300]
+    text = '。'.join(parts[:3])[:299]
+    if text and not text.endswith('。'):
+        text += '。'
+    return text
 
 
-_CONFLICT_THEMES = (
-    ('身份', ('身份', '魂穿', '穿越', '太奶', '亲生', '真假', '母亲', '父亲')),
-    ('家族关系', ('报复', '女儿', '儿子', '家里', '婚')),
-    ('秘密', ('密码', '保险箱', '秘密')),
-)
+_GENERIC_CONFLICT = ('争吵', '冲突', '反对', '拒绝', '决定', '离开', '揭开', '对质', '威胁', '发现')
 
 
-def _compose_conflict(beats: list[dict[str, Any]], row_lines: list[str]) -> str:
-    """Who stands against whom, and what they are fighting over. Not a pasted beat."""
+def _compose_conflict(beats: list[dict[str, Any]], row_lines: list[str], names: list[str] | None = None) -> str:
+    """A conflict between accepted names, or a neutral sentence when the names are not reliable."""
     real = _real_beats(beats, row_lines)
     if not real:
-        return '人物之间的对立还没有从对白里确定。'
-    blob = '\n'.join(_sentence(beat['summary']) for beat in real)
-    ranked = []
-    for label, words in _CONFLICT_THEMES:
-        hits = sum(1 for beat in real if any(word in str(beat.get('summary') or '') for word in words))
-        if hits:
-            ranked.append((hits, label))
-    ranked.sort(reverse=True)
-    names = _people_mentioned(blob, blob)[:2]
-    subject = '和'.join(names) if len(names) >= 2 else (names[0] if names else '人物')
-    if ranked and len(names) >= 2:
-        return f'{subject}对立，争的是{ranked[0][1]}。'[:200]
-    if ranked:
-        return f'{subject}面对的主要冲突是{ranked[0][1]}被质疑。'[:200]
-    return '人物之间互相质疑，争的是谁才站在自己一边。'
+        return '人物之间的分歧还没有从这些段落里确定。'
+    summaries = [str(beat.get('summary') or '') for beat in real]
+    repeated = [word for word in _GENERIC_CONFLICT if sum(word in text for text in summaries) >= 2]
+    if not repeated:
+        repeated = [word for word in _GENERIC_CONFLICT if any(word in text for text in summaries)]
+    topic = '、'.join(repeated[:2]) if repeated else '分歧'
+    clean: list[str] = []
+    for name in names or []:
+        kept = _clean_person_name(name)
+        if kept and kept not in clean:
+            clean.append(kept)
+    if len(clean) >= 2:
+        return f'{clean[0]}与{clean[1]}之间的主要冲突是{topic}。'[:200]
+    return f'全片的主要冲突是人物之间反复出现的{topic}。'[:200]
 
 
 _NAME_STOP = frozenset({
@@ -1615,12 +1623,8 @@ def _key_score(beat: dict[str, Any]) -> float:
 
 
 def _muddled(beat: dict[str, Any]) -> bool:
-    """A line-by-line retelling is not a key point, even if it mentions a quarrel."""
-    summary = str(beat.get('summary') or '')
-    commas = summary.count('，') + summary.count(',')
-    if commas >= 3:
-        return True
-    return commas >= 2 and _turn_signal(summary) == 0 and not any(word in summary for word in _PREMISE_CUES)
+    """Failed lines are not highlights. A long sentence with commas can still be one."""
+    return not _readable_beat(beat)
 
 
 def _readable_beat(beat: dict[str, Any]) -> bool:
@@ -1676,6 +1680,15 @@ def _pick_highlights(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
             picked.remove(drop)
             changed = True
             break
+    while len(picked) < target:
+        candidates = [
+            index for index in readable
+            if index not in picked and all(abs(index - chosen) > 1 for chosen in picked)
+        ]
+        if not candidates:
+            break
+        picked.append(max(candidates, key=lambda index: (_key_score(beats[index]), -float(beats[index]['start']))))
+    picked.sort()
     return [beats[index] for index in picked[:target]]
 
 
@@ -1716,32 +1729,16 @@ def _once_only_fragment(name: str, text: str) -> bool:
 
 
 def _people_mentioned(blob: str, transcript: str) -> list[str]:
-    """Names in the summaries. 容日向 is dropped when it only exists inside 容日向姐姐."""
-    counts: dict[str, int] = {}
-    patterns = (
-        r'[\u4e00-\u9fff]{1,2}(?:小姐|先生|总)',
-        r'[\u4e00-\u9fff]{2}(?=说|问|道|叫)',
-        r'([\u4e00-\u9fff])\1',
-    )
-    for pattern in patterns:
-        for token in re.findall(pattern, f'{blob}\n{transcript}'):
-            name = token if isinstance(token, str) and len(token) > 1 else ''
-            if len(token) == 1:
-                name = token + token
-            cleaned = _clean_person_name(name)
-            if not cleaned or _relation_style_name(cleaned) or _bare_relation(cleaned) or _family_label(cleaned):
-                continue
-            if not cleaned.endswith(('小姐', '先生', '总')) and cleaned not in (transcript or ''):
-                continue
-            counts[cleaned] = counts.get(cleaned, 0) + 1
+    """The recurring-name list, then fragments removed. A name must also appear in a summary."""
     source = f'{transcript}\n{blob}'
     kept: list[str] = []
-    for name in sorted(counts, key=lambda item: (-counts[item], item)):
-        if any(other != name and other.startswith(name) and len(other) > len(name) for other in counts):
+    for name in _names_addressed(source):
+        if _cut_from_longer_name(name, source) or _relation_style_name(name):
             continue
-        if _cut_from_longer_name(name, source) or _once_only_fragment(name, source):
+        if blob and name not in blob:
             continue
-        kept.append(name)
+        if name not in kept:
+            kept.append(name)
         if len(kept) >= 8:
             break
     return kept
@@ -1829,14 +1826,17 @@ def build_story_map(
     summaries = [str(beat.get('summary') or '') for beat in collected if beat.get('summary') != _FAILED_SUMMARY]
     row_lines = [row.text for row in doc.rows]
     logline = _compose_logline(collected, row_lines) or '整段对白没有整理成剧情摘要。'
-    core_conflict = _compose_conflict(collected, row_lines)
+    if logline and not logline.endswith('。'):
+        logline += '。'
+    mentioned = _people_mentioned('\n'.join(summaries), transcript)
     characters = [
         {
             'name': name,
             'description': _description_from_summaries(name, summaries),
         }
-        for name in _people_mentioned('\n'.join(summaries), transcript)
+        for name in mentioned
     ]
+    core_conflict = _compose_conflict(collected, row_lines, [person['name'] for person in characters])
     logline, core_conflict, characters, collected = _finish_story_text(logline, core_conflict, characters, collected)
     ranked = _pick_highlights([
         beat for beat in collected
